@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -56,10 +56,12 @@ class BroadcastManager:
         on_blocked: Callable[[int], Awaitable[Any]] | None = None,
         *,
         delay_seconds: float = 0.055,
+        admin_ids_provider: Callable[[], Iterable[int]] | None = None,
     ) -> None:
         self.sessions = sessionmaker
         self.tg = tg
         self.admin_ids = admin_ids
+        self.admin_ids_provider = admin_ids_provider
         self.app_link = app_link
         self.on_blocked = on_blocked
         self.delay_seconds = delay_seconds
@@ -94,9 +96,15 @@ class BroadcastManager:
             await task
 
     async def _targets(self) -> list[int]:
+        admins: set[int] = set(self.admin_ids)
+        if self.admin_ids_provider is not None:
+            try:
+                admins |= {int(i) for i in self.admin_ids_provider()}
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось получить список администраторов")
         async with self.sessions() as session:
             rows = await session.scalars(select(User.telegram_id).where(User.bot_blocked == 0).order_by(User.telegram_id))
-            return [int(uid) for uid in rows if int(uid) not in self.admin_ids]
+            return [int(uid) for uid in rows if int(uid) not in admins]
 
     def _markup(self) -> dict[str, Any] | None:
         if not self.app_link:

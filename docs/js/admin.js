@@ -1,4 +1,4 @@
-/* Админ-панель: выдача мишек, каналы, статистика, рассылка. */
+/* Админ-панель: выдача мишек, каналы, статистика, администраторы, рассылка. */
 (function () {
   "use strict";
 
@@ -12,7 +12,7 @@
   var initialized = false;
   var ctx = { onChange: null, onClose: null };
   var activeTab = "bears";
-  var data = { bears: null, chats: null, stats: null, broadcast: null };
+  var data = { bears: null, chats: null, stats: null, admins: null, broadcast: null };
   var bcDraft = "";
   var broadcastTimer = null;
   var bcJobId = null;
@@ -260,7 +260,7 @@
       '<div class="field"><label for="chatInvite">Ссылка-приглашение <span class="field__opt">для закрытого канала</span></label>' +
       '<input id="chatInvite" name="invite_link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://t.me/+…" maxlength="512"></div>' +
       '<div id="addChatAlert" class="alert alert--error" role="alert" hidden></div>' +
-      '<div class="form__foot"><p class="hint">Бот должен быть администратором канала или чата. Для публичного канала достаточно @username; для закрытого — числовой ID и ссылка-приглашение. После добавления всем участникам нужно заново нажать «Проверить».</p>' +
+      '<div class="form__foot"><p class="hint">Бот должен быть администратором канала или чата. Если канал принимает участников по заявке, боту нужно право «Приглашать пользователей» — тогда он увидит заявку и покажет участнику «Заявка на рассмотрении», пока её не одобрят. Для публичного канала достаточно @username; для закрытого — числовой ID и ссылка-приглашение. После добавления всем участникам нужно заново нажать «Проверить».</p>' +
       '<button type="submit" class="btn btn--primary" id="addChatSubmit">' + icon("plus") + '<span class="btn__label">Добавить</span></button></div>' +
       "</form>";
 
@@ -463,6 +463,145 @@
     }
   }
 
+  /* ── Администраторы ─────────────────────────────────────────────────────── */
+
+  function adminDisplayName(a) {
+    var name = [a.first_name || "", a.last_name || ""].join(" ").trim();
+    return name || "Без имени";
+  }
+
+  function renderAdmins() {
+    var panel = els.panels.admins;
+    var d = data.admins;
+    if (!d) return;
+    var admins = d.admins || [];
+    var html = "";
+
+    html +=
+      '<form class="admin-card form" id="addAdminForm" novalidate>' +
+      '<div class="admin-section__head"><h3>Добавить администратора</h3></div>' +
+      '<div class="field"><label for="adminRef">Telegram ID или @username</label>' +
+      '<input id="adminRef" name="user" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Например, 123456789 или @username" maxlength="128" required></div>' +
+      '<div id="addAdminAlert" class="alert alert--error" role="alert" hidden></div>' +
+      '<div class="form__foot"><p class="hint">Новый администратор сразу получит доступ к панели: выдача мишек, каналы, статистика, рассылка и управление администраторами. По @username можно добавить только того, кто уже открывал приложение; по числовому Telegram ID — любого.</p>' +
+      '<button type="submit" class="btn btn--primary" id="addAdminSubmit">' + icon("plus") + '<span class="btn__label">Добавить</span></button></div>' +
+      "</form>";
+
+    html += '<div class="admin-section">';
+    html +=
+      '<div class="admin-section__head"><h3>Администраторы</h3><span class="pill-count">' + admins.length + "</span></div>";
+    if (!admins.length) {
+      html += emptyHtml("shield", "Пока нет администраторов", "Добавьте первого администратора по Telegram ID или @username.");
+    } else {
+      html += '<div class="user-list">';
+      admins.forEach(function (a) {
+        var isEnv = a.source === "env";
+        var meta = handleLabel(a);
+        if (a.added_at) meta += " · добавлен " + UI.formatDate(a.added_at);
+        var tags = isEnv
+          ? ' <span class="tag tag--blue">из настроек</span>'
+          : ' <span class="tag tag--green">через панель</span>';
+        if (a.is_self) tags += ' <span class="tag tag--amber">это ты</span>';
+        var action = "";
+        if (a.removable && !a.is_self) {
+          action =
+            '<button type="button" class="icon-btn icon-btn--danger admin-user__btn" data-action="delete-admin" data-id="' +
+            esc(String(a.id)) +
+            '" aria-label="Снять администратора ' +
+            esc(adminDisplayName(a)) +
+            '">' +
+            icon("trash") +
+            "</button>";
+        }
+        html +=
+          '<article class="admin-user">' +
+          '<div class="avatar avatar--sm">' + esc(UI.initials(a.first_name, a.last_name)) + "</div>" +
+          '<div class="admin-user__info">' +
+          '<div class="admin-user__name">' + esc(adminDisplayName(a)) + tags + "</div>" +
+          '<div class="admin-user__meta">' + esc(meta) + "</div>" +
+          "</div>" +
+          action +
+          "</article>";
+      });
+      html += "</div>";
+    }
+    html += "</div>";
+
+    panel.innerHTML = html;
+  }
+
+  async function loadAdmins() {
+    var panel = els.panels.admins;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getAdmins();
+      data.admins = res;
+      renderAdmins();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  async function onAddAdminSubmit(form) {
+    var input = form.querySelector("#adminRef");
+    var alertBox = form.querySelector("#addAdminAlert");
+    var submit = form.querySelector("#addAdminSubmit");
+    if (alertBox) alertBox.hidden = true;
+    var ref = input.value.trim();
+    if (!ref) {
+      if (alertBox) {
+        alertBox.textContent = "Укажите Telegram ID или @username нового администратора";
+        alertBox.hidden = false;
+      }
+      input.focus();
+      return;
+    }
+    UI.setLoading(submit, true, "Добавляем…");
+    try {
+      var res = await API.admin.addAdmin(ref);
+      data.admins = res;
+      renderAdmins();
+      UI.toast(res.message || "Администратор добавлен", "success");
+      UI.haptic("success");
+    } catch (err) {
+      UI.setLoading(submit, false);
+      if (alertBox) {
+        alertBox.textContent = err.message || "Не удалось добавить администратора";
+        alertBox.hidden = false;
+      }
+      UI.toast(err.message || "Не удалось добавить администратора", "error");
+      UI.haptic("error");
+    }
+  }
+
+  async function onDeleteAdminClick(btn) {
+    var id = btn.getAttribute("data-id");
+    var admin = null;
+    ((data.admins && data.admins.admins) || []).forEach(function (a) {
+      if (String(a.id) === String(id)) admin = a;
+    });
+    if (!admin) return;
+    var ok = await UI.confirm({
+      title: "Снять администратора?",
+      text: adminDisplayName(admin) + " потеряет доступ к админ-панели. Его профиль и выданные мишки останутся на месте.",
+      confirmText: "Снять",
+      cancelText: "Оставить",
+      danger: true,
+      icon: "shield",
+    });
+    if (!ok) return;
+    UI.setLoading(btn, true, "");
+    try {
+      var res = await API.admin.removeAdmin(id);
+      data.admins = res;
+      renderAdmins();
+      UI.toast(res.message || "Администратор снят", "success");
+    } catch (err) {
+      UI.setLoading(btn, false);
+      UI.toast(err.message || "Не удалось снять администратора", "error");
+    }
+  }
+
   /* ── Рассылка ───────────────────────────────────────────────────────────── */
 
   function jobProgress(job) {
@@ -645,6 +784,7 @@
     if (tab === "bears") return loadBears();
     if (tab === "chats") return loadChats();
     if (tab === "stats") return loadStats();
+    if (tab === "admins") return loadAdmins();
     if (tab === "broadcast") return loadBroadcast();
     return Promise.resolve();
   }
@@ -680,6 +820,7 @@
     if (activeTab === "bears") await loadBears();
     else if (activeTab === "chats") await loadChats();
     else if (activeTab === "stats") await loadStats();
+    else if (activeTab === "admins") await loadAdmins();
     else if (activeTab === "broadcast") await loadBroadcast();
     if (activeTab !== "bears") refreshBadge();
   }
@@ -696,6 +837,8 @@
       await onRevokeClick(actionEl);
     } else if (action === "delete-chat") {
       await onDeleteChatClick(actionEl);
+    } else if (action === "delete-admin") {
+      await onDeleteAdminClick(actionEl);
     } else if (action === "open-link") {
       UI.openLink(actionEl.getAttribute("data-link"));
     } else if (action === "bc-start") {
@@ -706,10 +849,17 @@
   }
 
   function onAdminBodySubmit(event) {
-    var form = event.target.closest("#addChatForm");
-    if (!form) return;
-    event.preventDefault();
-    onAddChatSubmit(form);
+    var chatForm = event.target.closest("#addChatForm");
+    if (chatForm) {
+      event.preventDefault();
+      onAddChatSubmit(chatForm);
+      return;
+    }
+    var adminForm = event.target.closest("#addAdminForm");
+    if (adminForm) {
+      event.preventDefault();
+      onAddAdminSubmit(adminForm);
+    }
   }
 
   function onAdminBodyInput(event) {
@@ -734,6 +884,7 @@
         bears: document.getElementById("panelBears"),
         chats: document.getElementById("panelChats"),
         stats: document.getElementById("panelStats"),
+        admins: document.getElementById("panelAdmins"),
         broadcast: document.getElementById("panelBroadcast"),
       },
     };

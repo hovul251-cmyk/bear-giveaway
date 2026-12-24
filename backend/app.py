@@ -63,8 +63,12 @@ async def run(settings: Settings) -> None:
             service.bot_username = settings.bot_username or tg.username
             log.info("Бот: @%s (id=%s)", service.bot_username, tg.bot_id)
 
-        if not settings.admin_ids:
+        await service.load_admins()
+
+        if not service.all_admin_ids():
             log.warning("ADMIN_IDS не заданы — админ-панель будет недоступна.")
+        else:
+            log.info("Администраторов: %s (из них через панель: %s)", len(service.all_admin_ids()), len(service.all_admin_ids() - set(settings.admin_ids)))
 
         broadcast = BroadcastManager(
             sessions,
@@ -72,6 +76,7 @@ async def run(settings: Settings) -> None:
             settings.admin_ids,
             app_link=service.app_link(),
             on_blocked=service.mark_bot_blocked,
+            admin_ids_provider=service.all_admin_ids,
         )
         app = create_app(settings, service, broadcast)
         runner = web.AppRunner(app, access_log=None)

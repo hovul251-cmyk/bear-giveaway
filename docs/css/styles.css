@@ -694,6 +694,20 @@ textarea {
   border-color: rgba(39, 163, 106, 0.26);
 }
 
+.chat-item.is-pending {
+  background: rgba(255, 249, 240, 0.94);
+  border-color: rgba(232, 147, 42, 0.34);
+}
+
+.chat-item.is-pending .chat-item__meta {
+  color: var(--amber-deep);
+}
+
+.chat-item.is-pending .chat-item__cta {
+  color: var(--amber-deep);
+  background: var(--amber-soft);
+}
+
 .chat-item.is-missing {
   background: rgba(255, 247, 247, 0.94);
   border-color: rgba(226, 85, 85, 0.36);
@@ -1775,6 +1789,16 @@ textarea {
 .tag--green {
   background: var(--green-soft);
   color: var(--green-deep);
+}
+
+.tag--blue {
+  background: var(--blue-soft);
+  color: var(--blue-dark);
+}
+
+.tag--amber {
+  background: var(--amber-soft);
+  color: var(--amber-deep);
 }
 
 .admin-empty {

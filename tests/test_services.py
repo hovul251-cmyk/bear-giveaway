@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from backend.services import ServiceError
+from backend.models import JoinRequest, now_ts
+from backend.services import JOIN_REQUEST_TTL_SECONDS, GiveawayService, ServiceError
 from conftest import ADMIN_ID, add_two_chats, make_ready_pair, register, tg_user
 
 
@@ -455,3 +456,202 @@ async def test_bot_start_records_pending_referral(env):
     await service.handle_bot_start({**message, "text": "/help"})
     assert len(tg.messages_to(7001)) == 2
     assert "Как участвовать" in tg.messages_to(7001)[1]["text"]
+
+
+async def test_panel_admins_crud_and_alerts(env):
+    service, tg = env.service, env.tg
+    assert service.all_admin_ids() == {ADMIN_ID}
+
+    await register(service, 7001, name="Помощник", username="helper")
+    listed = await service.admin_list_admins(ADMIN_ID)
+    assert [a["id"] for a in listed["admins"]] == [ADMIN_ID]
+    assert listed["admins"][0]["source"] == "env"
+    assert listed["admins"][0]["removable"] is False
+    assert listed["admins"][0]["is_self"] is True
+    assert listed["env_admin_ids"] == [ADMIN_ID]
+
+    # Добавление по @username (регистр не важен).
+    added = await service.admin_add_admin("@Helper", ADMIN_ID)
+    assert added["message"] == "Администратор добавлен"
+    by_id = {a["id"]: a for a in added["admins"]}
+    assert by_id[7001]["source"] == "panel"
+    assert by_id[7001]["removable"] is True
+    assert by_id[7001]["is_self"] is False
+    assert by_id[7001]["username"] == "helper"
+    assert by_id[7001]["first_name"] == "Помощник"
+    assert service.is_admin(7001) is True
+    assert any("права администратора" in m["text"] for m in tg.messages_to(7001))
+
+    # Дубликат и ошибки валидации.
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_add_admin("7001", ADMIN_ID)
+    assert exc_info.value.code == "admin_exists" and exc_info.value.status == 409
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_add_admin("   ", ADMIN_ID)
+    assert exc_info.value.code == "admin_required"
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_add_admin("не админ", ADMIN_ID)
+    assert exc_info.value.code == "bad_admin_ref"
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_add_admin("@nobody_here", ADMIN_ID)
+    assert exc_info.value.code == "admin_user_not_found" and exc_info.value.status == 404
+
+    # По числовому ID можно добавить даже того, кто ещё не открывал приложение;
+    # исключение из антифрода для админа действует сразу после входа.
+    added = await service.admin_add_admin("8000000009", ADMIN_ID)
+    assert service.is_admin(8_000_000_009) is True
+    assert [a["id"] for a in added["admins"]] == [ADMIN_ID, 7001, 8_000_000_009]
+    state = await register(service, 8_000_000_009, name="Новый админ")
+    assert state["account_ok"] is True
+    assert state["is_admin"] is True
+
+    # Уведомления о готовности/ошибках уходят и добавленным админам.
+    await service._send_admin_alert("Проверка связи")
+    assert any("Проверка связи" in m["text"] for m in tg.messages_to(7001))
+    assert any("Проверка связи" in m["text"] for m in tg.messages_to(8_000_000_009))
+
+    # Снять самого себя нельзя; админа из ADMIN_IDS — тоже.
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_remove_admin(7001, 7001)
+    assert exc_info.value.code == "cannot_remove_self"
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_remove_admin(ADMIN_ID, 7001)
+    assert exc_info.value.code == "env_admin"
+
+    # Новый экземпляр сервиса подхватывает добавленных админов из БД.
+    fresh = GiveawayService(env.settings, env.sessions, tg)
+    await fresh.load_admins()
+    assert fresh.all_admin_ids() == {ADMIN_ID, 7001, 8_000_000_009}
+
+    removed = await service.admin_remove_admin(7001, ADMIN_ID)
+    assert [a["id"] for a in removed["admins"]] == [ADMIN_ID, 8_000_000_009]
+    assert service.is_admin(7001) is False
+    with pytest.raises(ServiceError) as exc_info:
+        await service.admin_remove_admin(7001, ADMIN_ID)
+    assert exc_info.value.code == "not_found"
+
+
+async def test_join_request_is_pending_until_approved(env):
+    service, tg = env.service, env.tg
+    chats = await add_two_chats(service)
+    await register(service, 5001, name="Реферер")
+    await register(service, 6001, name="Друг", start_param="ref_5001")
+    tg.default_subscribed = False
+
+    async def apply(chat, uid, *, is_bot=False):
+        await service.handle_join_request(
+            {
+                "chat": {"id": chat["chat_id"], "title": chat["title"], "type": chat["type"]},
+                "from": {"id": uid, "is_bot": is_bot},
+            }
+        )
+
+    # Заявка в обязательный канал: в состоянии — pending, проверка не проходит.
+    tg.set_member(chats[1]["chat_id"], 6001, "member")
+    await apply(chats[0], 6001)
+    state = await service.get_state(6001)
+    assert state["pending_chat_ids"] == [chats[0]["id"]]
+    assert state["subscriptions_ok"] is False
+
+    result = await service.check_subscriptions(6001)
+    assert result["ok"] is False
+    assert result["reason"] == "pending_approval"
+    assert result["missing"] == []
+    assert [p["id"] for p in result["pending"]] == [chats[0]["id"]]
+    assert result["state"]["pending_chat_ids"] == [chats[0]["id"]]
+    ref_state = await service.get_state(5001)
+    assert ref_state["qualified_referrals"] == 0
+    assert ref_state["pending_referrals"] == 1
+
+    # Второй канал ещё не подписан — проверка сообщает и о pending, и о missing.
+    tg.set_member(chats[1]["chat_id"], 6001, "left")
+    result = await service.check_subscriptions(6001)
+    assert result["reason"] == "not_subscribed"
+    assert [m["id"] for m in result["missing"]] == [chats[1]["id"]]
+    assert [p["id"] for p in result["pending"]] == [chats[0]["id"]]
+
+    # Заявку одобрили (chat_member subscribed) — pending исчезает, но подписка ещё не полная.
+    tg.set_member(chats[0]["chat_id"], 6001, "member")
+    await service.handle_chat_member_update(
+        {
+            "chat": {"id": chats[0]["chat_id"], "title": chats[0]["title"]},
+            "from": {"id": ADMIN_ID},
+            "old_chat_member": {"status": "left", "user": {"id": 6001}},
+            "new_chat_member": {"status": "member", "user": {"id": 6001}},
+        }
+    )
+    state = await service.get_state(6001)
+    assert state["pending_chat_ids"] == []
+    result = await service.check_subscriptions(6001)
+    assert result["reason"] == "not_subscribed"
+    assert [m["id"] for m in result["missing"]] == [chats[1]["id"]]
+    assert result["pending"] == []
+
+    # Подписался на второй канал — проверка проходит, друг засчитан.
+    tg.set_member(chats[1]["chat_id"], 6001, "member")
+    result = await service.check_subscriptions(6001)
+    assert result["ok"] is True
+    assert result["reason"] == "ok"
+    assert (await service.get_state(5001))["qualified_referrals"] == 1
+
+    # Заявка в необязательный чат и заявка от бота игнорируются.
+    await apply({"chat_id": -100999, "title": "Лишний", "type": "channel"}, 6001)
+    await apply(chats[0], 6001, is_bot=True)
+    assert (await service.get_state(6001))["pending_chat_ids"] == []
+
+    # Просроченная заявка (3 суток) больше не считается ожидающей и удаляется.
+    await register(service, 6002, name="Второй")
+    await apply(chats[0], 6002)
+    async with env.sessions() as session:
+        async with session.begin():
+            row = await session.get(JoinRequest, {"user_id": 6002, "chat_id": chats[0]["chat_id"]})
+            row.created_at = now_ts() - JOIN_REQUEST_TTL_SECONDS - 10
+    assert (await service.get_state(6002))["pending_chat_ids"] == []
+    result = await service.check_subscriptions(6002)
+    assert result["reason"] == "not_subscribed"
+    assert [m["id"] for m in result["missing"]] == [chats[0]["id"], chats[1]["id"]]
+    assert result["pending"] == []
+    async with env.sessions() as session:
+        assert await session.get(JoinRequest, {"user_id": 6002, "chat_id": chats[0]["chat_id"]}) is None
+
+    # Удаление канала из обязательных очищает его заявки.
+    await apply(chats[1], 6002)
+    assert (await service.get_state(6002))["pending_chat_ids"] == [chats[1]["id"]]
+    await service.admin_remove_chat(chats[1]["id"])
+    assert (await service.get_state(6002))["pending_chat_ids"] == []
+
+
+async def test_reconcile_treats_pending_request_as_not_subscribed(env):
+    service, tg = env.service, env.tg
+    chats = await make_ready_pair(env)
+
+    # Друг 6001 вышел из канала и подал заявку на возврат: заявка не подписка.
+    tg.set_member(chats[0]["chat_id"], 6001, "left")
+    await service.handle_join_request({"chat": {"id": chats[0]["chat_id"]}, "from": {"id": 6001}})
+    assert (await service.get_state(6001))["pending_chat_ids"] == [chats[0]["id"]]
+
+    stats = await service.reconcile()
+    assert stats["referrals_invalidated"] == 1
+    assert (await service.get_state(5001))["qualified_referrals"] == 1
+    state = await service.get_state(6001)
+    assert state["subscriptions_ok"] is False
+    assert state["pending_chat_ids"] == [chats[0]["id"]]
+
+
+async def test_bot_update_dispatch_for_join_request(env):
+    from backend.bot import ALLOWED_UPDATES, BotRunner
+
+    assert "chat_join_request" in ALLOWED_UPDATES
+    chats = await add_two_chats(env.service)
+    await register(env.service, 4444, name="Заявитель")
+    runner = BotRunner(env.service)
+    await runner.handle_update(
+        {
+            "update_id": 1,
+            "chat_join_request": {
+                "chat": {"id": chats[0]["chat_id"], "title": chats[0]["title"], "type": "channel"},
+                "from": {"id": 4444, "first_name": "Заявитель"},
+            },
+        }
+    )
+    assert (await env.service.get_state(4444))["pending_chat_ids"] == [chats[0]["id"]]

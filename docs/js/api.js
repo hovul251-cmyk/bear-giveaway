@@ -205,6 +205,15 @@
       getStats: function () {
         return request("/api/admin/stats");
       },
+      getAdmins: function () {
+        return request("/api/admin/admins");
+      },
+      addAdmin: function (user) {
+        return post("/api/admin/admins", { user: user });
+      },
+      removeAdmin: function (userId) {
+        return request("/api/admin/admins/" + encodeURIComponent(userId), { method: "DELETE" });
+      },
       startBroadcast: function (text) {
         return post("/api/admin/broadcast", { text: text });
       },

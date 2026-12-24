@@ -59,6 +59,7 @@ async def build_web(env, settings):
         app_link=env.service.app_link(),
         on_blocked=env.service.mark_bot_blocked,
         delay_seconds=0,
+        admin_ids_provider=env.service.all_admin_ids,
     )
     app = create_app(settings, env.service, broadcast, docs_dir=docs)
     client = TestClient(TestServer(app))
@@ -347,12 +348,15 @@ async def test_admin_endpoints_require_admin(web_env):
         ("get", "/api/admin/bears", None),
         ("get", "/api/admin/chats", None),
         ("get", "/api/admin/stats", None),
+        ("get", "/api/admin/admins", None),
         ("get", "/api/admin/broadcast/current", None),
         ("post", "/api/admin/bears/issue", {"user_id": 5001}),
         ("post", "/api/admin/bears/revoke", {"user_id": 5001}),
         ("post", "/api/admin/chats", {"chat": "@x"}),
         ("delete", "/api/admin/chats/1", None),
         ("post", "/api/admin/chats", {"chat": "@x"}),
+        ("post", "/api/admin/admins", {"user": "5001"}),
+        ("delete", "/api/admin/admins/5001", None),
         ("post", "/api/admin/broadcast", {"text": "привет"}),
     ]
     for method, path, body in calls:
@@ -487,6 +491,150 @@ async def test_admin_bears_chats_stats_flow(web_env, env):
     resp = await client.get("/api/admin/chats", headers=admin)
     chats = (await resp.json())["chats"]
     assert [c["id"] for c in chats] == [chat2["id"]]
+
+
+async def test_admin_management_endpoints(web_env, env):
+    client, tg, service = web_env.client, env.tg, env.service
+    admin = dev_headers(ADMIN_ID, first_name="Главный")
+    await client.post("/api/auth", json={}, headers=admin)
+
+    # Обычный пользователь уже открывал приложение — его можно добавить по @username.
+    helper = dev_headers(9001, first_name="Помощник", username="helper")
+    helper_state = (await (await client.post("/api/auth", json={}, headers=helper)).json())["state"]
+    assert helper_state["is_admin"] is False
+    assert (await client.get("/api/admin/admins", headers=helper)).status == 403
+
+    resp = await client.get("/api/admin/admins", headers=admin)
+    data = await resp.json()
+    assert data["ok"] is True
+    assert data["env_admin_ids"] == [ADMIN_ID]
+    assert [a["id"] for a in data["admins"]] == [ADMIN_ID]
+    assert data["admins"][0]["source"] == "env"
+    assert data["admins"][0]["removable"] is False
+    assert data["admins"][0]["is_self"] is True
+
+    resp = await client.post("/api/admin/admins", json={"user": "@helper"}, headers=admin)
+    assert resp.status == 200
+    added = await resp.json()
+    assert added["message"] == "Администратор добавлен"
+    assert [a["id"] for a in added["admins"]] == [ADMIN_ID, 9001]
+    panel_admin = added["admins"][1]
+    assert panel_admin["source"] == "panel"
+    assert panel_admin["removable"] is True
+    assert panel_admin["username"] == "helper"
+    assert panel_admin["is_self"] is False
+    assert any("права администратора" in m["text"] for m in tg.messages_to(9001))
+
+    # Новый админ сразу получает доступ к API и видит кнопку «Админ» в состоянии.
+    resp = await client.get("/api/state", headers=helper)
+    assert (await resp.json())["state"]["is_admin"] is True
+    resp = await client.get("/api/admin/admins", headers=helper)
+    assert resp.status == 200
+    helper_view = await resp.json()
+    me = next(a for a in helper_view["admins"] if a["id"] == 9001)
+    assert me["is_self"] is True
+    assert (await client.get("/api/admin/stats", headers=helper)).status == 200
+
+    # Валидация.
+    resp = await client.post("/api/admin/admins", json={}, headers=admin)
+    assert resp.status == 400 and (await resp.json())["code"] == "admin_required"
+    resp = await client.post("/api/admin/admins", json={"user": True}, headers=admin)
+    assert resp.status == 400 and (await resp.json())["code"] == "bad_admin_ref"
+    resp = await client.post("/api/admin/admins", json={"user": "???"}, headers=admin)
+    assert resp.status == 400 and (await resp.json())["code"] == "bad_admin_ref"
+    resp = await client.post("/api/admin/admins", json={"user": "9001"}, headers=admin)
+    assert resp.status == 409 and (await resp.json())["code"] == "admin_exists"
+    resp = await client.post("/api/admin/admins", json={"user": "@ghost_user"}, headers=admin)
+    assert resp.status == 404 and (await resp.json())["code"] == "admin_user_not_found"
+
+    # Нельзя снять самого себя (панельного админа) и админа из ADMIN_IDS.
+    resp = await client.delete("/api/admin/admins/9001", headers=helper)
+    assert resp.status == 400 and (await resp.json())["code"] == "cannot_remove_self"
+    resp = await client.delete(f"/api/admin/admins/{ADMIN_ID}", headers=helper)
+    assert resp.status == 400 and (await resp.json())["code"] == "env_admin"
+
+    # Добавление по числовому ID (пользователь ещё не заходил) + исключение из антифрода.
+    resp = await client.post("/api/admin/admins", json={"user": 8_000_000_009}, headers=admin)
+    assert resp.status == 200
+    data = await resp.json()
+    assert [a["id"] for a in data["admins"]] == [ADMIN_ID, 9001, 8_000_000_009]
+    new_admin = dev_headers(8_000_000_009, first_name="Новичок")
+    resp = await client.get("/api/state", headers=new_admin)
+    state = (await resp.json())["state"]
+    assert state["is_admin"] is True
+    assert state["account_ok"] is True
+
+    # Снятие админа сразу закрывает доступ.
+    resp = await client.delete("/api/admin/admins/9001", headers=admin)
+    assert resp.status == 200
+    data = await resp.json()
+    assert data["message"] == "Администратор снят"
+    assert [a["id"] for a in data["admins"]] == [ADMIN_ID, 8_000_000_009]
+    resp = await client.get("/api/admin/admins", headers=helper)
+    assert resp.status == 403
+    resp = await client.get("/api/state", headers=helper)
+    assert (await resp.json())["state"]["is_admin"] is False
+    resp = await client.delete("/api/admin/admins/9001", headers=admin)
+    assert resp.status == 404 and (await resp.json())["code"] == "not_found"
+    resp = await client.delete("/api/admin/admins/not-a-number", headers=admin)
+    assert resp.status == 400
+
+    # Рассылка не уходит администраторам, добавленным через панель, но уходит остальным.
+    resp = await client.post("/api/admin/broadcast", json={"text": "Привет"}, headers=admin)
+    assert resp.status == 200
+    await web_env.broadcast.wait()
+    assert not [m for m in tg.messages_to(8_000_000_009) if m["text"] == "Привет"]
+    assert [m for m in tg.messages_to(9001) if m["text"] == "Привет"]
+
+
+async def test_join_request_pending_flow_via_web(web_env, env):
+    client, tg, service = web_env.client, env.tg, env.service
+    admin = dev_headers(ADMIN_ID)
+    await client.post("/api/auth", json={}, headers=admin)
+    chat1 = (await (await client.post("/api/admin/chats", json={"chat": "@chan_req"}, headers=admin)).json())["chat"]
+    chat2 = (await (await client.post("/api/admin/chats", json={"chat": "@chan_two"}, headers=admin)).json())["chat"]
+
+    user = dev_headers(6001, first_name="Заявитель")
+    await client.post("/api/auth", json={}, headers=user)
+    tg.default_subscribed = False
+    tg.set_member(chat2["chat_id"], 6001, "member")
+    await service.handle_join_request(
+        {"chat": {"id": chat1["chat_id"], "title": chat1["title"], "type": "channel"}, "from": {"id": 6001}}
+    )
+
+    # Состояние показывает заявку, проверка не пропускает и возвращает reason=pending_approval.
+    resp = await client.get("/api/state", headers=user)
+    state = (await resp.json())["state"]
+    assert state["pending_chat_ids"] == [chat1["id"]]
+    assert state["subscriptions_ok"] is False
+
+    resp = await client.post("/api/check", json={}, headers=user)
+    data = await resp.json()
+    assert data["ok"] is True
+    assert data["passed"] is False
+    assert data["reason"] == "pending_approval"
+    assert data["pending"] == [{"id": chat1["id"], "title": "Chan Req"}]
+    assert data["missing"] == []
+    assert data["state"]["pending_chat_ids"] == [chat1["id"]]
+
+    # Канал одобрил заявку: chat_member subscribed + подписка на второй канал → проверка проходит.
+    tg.set_member(chat1["chat_id"], 6001, "member")
+    tg.set_member(chat2["chat_id"], 6001, "member")
+    await service.handle_chat_member_update(
+        {
+            "chat": {"id": chat1["chat_id"], "title": chat1["title"]},
+            "from": {"id": ADMIN_ID},
+            "old_chat_member": {"status": "left", "user": {"id": 6001}},
+            "new_chat_member": {"status": "member", "user": {"id": 6001}},
+        }
+    )
+    resp = await client.get("/api/state", headers=user)
+    assert (await resp.json())["state"]["pending_chat_ids"] == []
+    resp = await client.post("/api/check", json={}, headers=user)
+    data = await resp.json()
+    assert data["passed"] is True
+    assert data["reason"] == "ok"
+    assert data["state"]["subscriptions_ok"] is True
 
 
 # ── рассылка ─────────────────────────────────────────────────────────────────

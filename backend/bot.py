@@ -17,7 +17,7 @@ from .telegram import (
 
 log = logging.getLogger(__name__)
 
-ALLOWED_UPDATES = ["message", "my_chat_member", "chat_member"]
+ALLOWED_UPDATES = ["message", "my_chat_member", "chat_member", "chat_join_request"]
 
 
 class BotRunner:
@@ -52,6 +52,8 @@ class BotRunner:
                 await self.service.handle_my_chat_member_update(update["my_chat_member"] or {})
             elif "chat_member" in update:
                 await self.service.handle_chat_member_update(update["chat_member"] or {})
+            elif "chat_join_request" in update:
+                await self.service.handle_join_request(update["chat_join_request"] or {})
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

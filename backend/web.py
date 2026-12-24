@@ -263,6 +263,32 @@ def create_app(
         await require_admin(request)
         return _ok(stats=await service.admin_stats())
 
+    async def admin_admins(request: web.Request) -> web.Response:
+        ctx = await require_admin(request)
+        return _ok(**await service.admin_list_admins(int(ctx.user["id"])))
+
+    async def admin_add_admin(request: web.Request) -> web.Response:
+        ctx = await require_admin(request)
+        data = await _read_json(request)
+        raw = data.get("user")
+        if raw is None:
+            raw = data.get("user_id")
+        if raw is None or not str(raw).strip():
+            raise ApiError("Укажите Telegram ID или @username нового администратора", code="admin_required")
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            raise ApiError("Укажите Telegram ID или @username нового администратора", code="bad_admin_ref")
+        result = await service.admin_add_admin(str(raw), int(ctx.user["id"]))
+        return _ok(**result)
+
+    async def admin_remove_admin(request: web.Request) -> web.Response:
+        ctx = await require_admin(request)
+        try:
+            target_id = int(request.match_info["user_id"])
+        except (KeyError, ValueError) as exc:
+            raise ApiError("Некорректный ID администратора", code="bad_request") from exc
+        result = await service.admin_remove_admin(target_id, int(ctx.user["id"]))
+        return _ok(**result)
+
     async def admin_broadcast_start(request: web.Request) -> web.Response:
         await require_admin(request)
         data = await _read_json(request)
@@ -322,6 +348,9 @@ def create_app(
     app.router.add_post("/api/admin/chats", admin_add_chat)
     app.router.add_delete("/api/admin/chats/{chat_pk}", admin_remove_chat)
     app.router.add_get("/api/admin/stats", admin_stats)
+    app.router.add_get("/api/admin/admins", admin_admins)
+    app.router.add_post("/api/admin/admins", admin_add_admin)
+    app.router.add_delete("/api/admin/admins/{user_id}", admin_remove_admin)
     app.router.add_post("/api/admin/broadcast", admin_broadcast_start)
     app.router.add_get("/api/admin/broadcast/current", admin_broadcast_current)
     app.router.add_get("/api/admin/broadcast/{job_id}", admin_broadcast_job)

@@ -80,3 +80,23 @@ class PendingReferral(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     referrer_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)
+
+
+class Admin(Base):
+    """Администратор, добавленный через админ-панель (в дополнение к ADMIN_IDS)."""
+
+    __tablename__ = "admins"
+
+    telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)
+
+
+class JoinRequest(Base):
+    """Заявка на вступление в обязательный канал/чат (ещё не одобрена админом)."""
+
+    __tablename__ = "join_requests"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)

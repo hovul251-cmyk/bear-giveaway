@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .auth import parse_referrer_id
 from .config import Settings
-from .models import PendingReferral, Referral, RequiredChat, User, now_ts
+from .models import Admin, JoinRequest, PendingReferral, Referral, RequiredChat, User, now_ts
 from .telegram import (
     InMemoryTelegramClient,
     TelegramBadRequest,
@@ -34,6 +34,8 @@ TelegramLike = TelegramClient | InMemoryTelegramClient
 
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 CHAT_TYPES = {"channel", "supergroup", "group"}
+# Сколько храним заявку на вступление, если Telegram не прислал событие об одобрении/отказе.
+JOIN_REQUEST_TTL_SECONDS = 3 * 24 * 60 * 60
 
 
 class ServiceError(Exception):
@@ -58,11 +60,23 @@ class GiveawayService:
         self.tg = tg
         self.bot_username: str = (settings.bot_username or getattr(tg, "username", "") or "").strip().lstrip("@")
         self._check_alert_at: dict[int, float] = {}
+        # Администраторы, добавленные через панель (кэш таблицы admins).
+        self._extra_admins: set[int] = set()
 
     # ── маленькие помощники ─────────────────────────────────────────────────
 
+    def all_admin_ids(self) -> set[int]:
+        return set(self.settings.admin_ids) | self._extra_admins
+
     def is_admin(self, telegram_id: int) -> bool:
-        return int(telegram_id) in self.settings.admin_ids
+        uid = int(telegram_id)
+        return uid in self.settings.admin_ids or uid in self._extra_admins
+
+    async def load_admins(self) -> None:
+        """Загружает администраторов, добавленных через панель (вызывается при старте)."""
+        async with self.sessions() as session:
+            ids = list(await session.scalars(select(Admin.telegram_id)))
+        self._extra_admins = {int(i) for i in ids}
 
     def is_account_ok(self, telegram_id: int) -> bool:
         """Антифрод «не новорег».
@@ -164,6 +178,15 @@ class GiveawayService:
         else:
             status = "in_progress"
         referral_link = self.app_link(f"ref_{user_id}")
+        pending_rows = await session.scalars(
+            select(JoinRequest.chat_id).where(
+                JoinRequest.user_id == user_id,
+                JoinRequest.created_at >= now_ts() - JOIN_REQUEST_TTL_SECONDS,
+            )
+        )
+        # Фронтенду нужны id записей RequiredChat (а не Telegram chat_id).
+        chat_id_to_pk = {int(c.chat_id): int(c.id) for c in chats}
+        pending_chat_ids = [chat_id_to_pk[int(cid)] for cid in pending_rows if int(cid) in chat_id_to_pk]
         first_name = user.first_name or "Друг"
         share_text = (
             f"🧸 {first_name}, держи шанс забрать Telegram-мишку! "
@@ -181,6 +204,7 @@ class GiveawayService:
             "account_ok": account_ok,
             "subscriptions_ok": bool(user.subscriptions_ok),
             "required_chats": [self._serialize_chat(c) for c in chats],
+            "pending_chat_ids": pending_chat_ids,
             "required_referrals": required,
             "qualified_referrals": qualified,
             "pending_referrals": counts["pending"],
@@ -313,14 +337,37 @@ class GiveawayService:
 
     # ── проверка подписок ───────────────────────────────────────────────────
 
-    async def _check_memberships(self, user_id: int, chats: list[RequiredChat]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    async def _check_memberships(
+        self, user_id: int, chats: list[RequiredChat]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Возвращает (missing, pending, errors).
+
+        pending — пользователь не состоит в канале, но в базе есть его заявка
+        на вступление (chat_join_request), которую администратор канала ещё не одобрил.
+        """
+        now = now_ts()
+        cutoff = now - JOIN_REQUEST_TTL_SECONDS
+        async with self.sessions() as session:
+            rows = (
+                await session.execute(
+                    select(JoinRequest.chat_id, JoinRequest.created_at).where(JoinRequest.user_id == user_id)
+                )
+            ).all()
+        pending_map = {int(cid): int(ts) for cid, ts in rows if int(ts) >= cutoff}
+        had_expired = any(int(ts) < cutoff for _, ts in rows)
+
         async def check_one(chat: RequiredChat) -> tuple[str, RequiredChat, str]:
+            def not_member_kind() -> str:
+                return "pending" if chat.chat_id in pending_map else "missing"
+
             try:
                 member = await self.tg.get_chat_member(chat.chat_id, user_id)
-                return ("ok" if is_member_subscribed(member) else "missing", chat, "")
+                if is_member_subscribed(member):
+                    return ("ok", chat, "")
+                return (not_member_kind(), chat, "")
             except TelegramError as exc:
                 if is_not_participant_error(exc):
-                    return ("missing", chat, "")
+                    return (not_member_kind(), chat, "")
                 log.warning("getChatMember chat=%s user=%s: %s", chat.chat_id, user_id, exc.description)
                 self._alert_check_error(chat, exc)
                 return ("error", chat, exc.description or "Не удалось проверить канал")
@@ -332,14 +379,35 @@ class GiveawayService:
         results = await asyncio.gather(*(check_one(c) for c in chats)) if chats else []
 
         missing: list[dict[str, Any]] = []
+        pending: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
+        approved_chat_ids: list[int] = []
         for kind, chat, message in results:
             item = {"id": chat.id, "chat_id": chat.chat_id, "title": chat.title}
             if kind == "missing":
                 missing.append(item)
+            elif kind == "pending":
+                pending.append(item)
             elif kind == "error":
                 errors.append({**item, "message": message})
-        return missing, errors
+            elif chat.chat_id in pending_map:
+                # Подписка подтверждена (заявку одобрили) — запись о заявке больше не нужна.
+                approved_chat_ids.append(chat.chat_id)
+
+        if approved_chat_ids or had_expired:
+            async with self.sessions() as session:
+                async with session.begin():
+                    if approved_chat_ids:
+                        await session.execute(
+                            delete(JoinRequest).where(
+                                JoinRequest.user_id == user_id, JoinRequest.chat_id.in_(approved_chat_ids)
+                            )
+                        )
+                    if had_expired:
+                        await session.execute(
+                            delete(JoinRequest).where(JoinRequest.user_id == user_id, JoinRequest.created_at < cutoff)
+                        )
+        return missing, pending, errors
 
     def _alert_check_error(self, chat: RequiredChat, exc: Exception) -> None:
         now = time.time()
@@ -367,10 +435,10 @@ class GiveawayService:
 
         if not self.is_account_ok(user_id):
             state = await self.get_state(user_id)
-            return {"ok": False, "reason": "new_account", "missing": [], "errors": [], "state": state}
+            return {"ok": False, "reason": "new_account", "missing": [], "pending": [], "errors": [], "state": state}
 
-        missing, errors = await self._check_memberships(user_id, chats)
-        all_ok = not missing and not errors
+        missing, pending, errors = await self._check_memberships(user_id, chats)
+        all_ok = not missing and not pending and not errors
         now = now_ts()
 
         became_ready = False
@@ -399,12 +467,13 @@ class GiveawayService:
                     referral.invalid_reason = None
                     newly_qualified = True
                     qualified_referrer_id = referral.referrer_id
-                elif (not all_ok) and missing and referral is not None and referral.status == "qualified":
+                elif (not all_ok) and (missing or pending) and referral is not None and referral.status == "qualified":
                     # Пользователь сам нажал «Проверить» и оказался не подписан —
                     # значит друг вылетел из канала, даже если событие не пришло.
-                    self._invalidate_referral(referral, f"left_chat:{missing[0]['chat_id']}", now)
+                    lost_chat = (missing or pending)[0]
+                    self._invalidate_referral(referral, f"left_chat:{lost_chat['chat_id']}", now)
                     invalidated_referrer_id = referral.referrer_id
-                    invalid_chat_title = missing[0]["title"]
+                    invalid_chat_title = lost_chat["title"]
 
                 became_ready = await self._refresh_ready(session, user_id)
                 if invalidated_referrer_id is not None:
@@ -434,12 +503,15 @@ class GiveawayService:
             reason = "ok"
         elif missing:
             reason = "not_subscribed"
+        elif pending:
+            reason = "pending_approval"
         else:
             reason = "check_error"
         return {
             "ok": all_ok,
             "reason": reason,
             "missing": [{"id": m["id"], "title": m["title"]} for m in missing],
+            "pending": [{"id": p["id"], "title": p["title"]} for p in pending],
             "errors": [{"id": e["id"], "title": e["title"], "message": e["message"]} for e in errors],
             "state": state,
         }
@@ -462,7 +534,7 @@ class GiveawayService:
         return False
 
     async def _send_admin_alert(self, text: str, reply_markup: dict[str, Any] | None = None) -> None:
-        for admin_id in self.settings.admin_ids:
+        for admin_id in sorted(self.all_admin_ids()):
             try:
                 await self.tg.send_message(admin_id, text, reply_markup=reply_markup)
             except Exception as exc:  # noqa: BLE001
@@ -561,6 +633,14 @@ class GiveawayService:
         if not chat_id or not user_id:
             return
         if is_member_subscribed(new_member):
+            # Заявку одобрили — запись об ожидающей заявке больше не нужна.
+            async with self.sessions() as session:
+                async with session.begin():
+                    await session.execute(
+                        delete(JoinRequest).where(
+                            JoinRequest.user_id == int(user_id), JoinRequest.chat_id == int(chat_id)
+                        )
+                    )
             # Вступление/возврат не восстанавливает снятого реферала — нужно снова нажать «Проверить».
             return
         if old_member and is_member_subscribed(old_member):
@@ -575,6 +655,33 @@ class GiveawayService:
             return
         title = required.title or chat.get("title") or "канал"
         await self._member_lost(int(user_id), int(chat_id), f"вышел из канала «{title}»")
+
+    async def handle_join_request(self, update: dict[str, Any]) -> None:
+        """Обрабатывает chat_join_request: пользователь подал заявку на вступление.
+
+        getChatMember для такого пользователя возвращает «не состоит», поэтому
+        запоминаем заявку, чтобы при проверке показать «Заявка на рассмотрении»
+        вместо «Не подписан». Засчитывается подписка только после одобрения.
+        """
+        chat = update.get("chat") or {}
+        sender = update.get("from") or {}
+        chat_id = chat.get("id")
+        user_id = sender.get("id")
+        if not chat_id or not user_id or sender.get("is_bot"):
+            return
+        chat_id = int(chat_id)
+        user_id = int(user_id)
+        now = now_ts()
+        async with self.sessions() as session:
+            async with session.begin():
+                required = await session.scalar(select(RequiredChat).where(RequiredChat.chat_id == chat_id))
+                if required is None:
+                    return
+                existing = await session.get(JoinRequest, {"user_id": user_id, "chat_id": chat_id})
+                if existing is None:
+                    session.add(JoinRequest(user_id=user_id, chat_id=chat_id, created_at=now))
+                else:
+                    existing.created_at = now
 
     async def _mark_bot_blocked(self, user_id: int, *, notify: bool = True) -> None:
         now = now_ts()
@@ -726,8 +833,10 @@ class GiveawayService:
                 blocked = await self._probe_blocked(uid)
                 if blocked:
                     return uid, True, [], 0
-                missing, errors = await self._check_memberships(uid, chats)
-                return uid, False, missing, len(errors)
+                missing, pending, errors = await self._check_memberships(uid, chats)
+                # Заявка на вступление не считается подпиской: для уже засчитанных
+                # пользователей это такой же повод снять статус, как выход из канала.
+                return uid, False, missing + pending, len(errors)
 
         results = await asyncio.gather(*(check_user(uid) for uid in targets))
         for uid, blocked, missing, error_count in results:
@@ -1041,7 +1150,9 @@ class GiveawayService:
                 if chat is None:
                     raise ServiceError("Канал не найден", code="not_found", status=404)
                 title = chat.title
+                chat_id = int(chat.chat_id)
                 await session.execute(delete(RequiredChat).where(RequiredChat.id == chat_pk))
+                await session.execute(delete(JoinRequest).where(JoinRequest.chat_id == chat_id))
                 chats = list(await session.scalars(select(RequiredChat).order_by(RequiredChat.id)))
                 return {
                     "message": f"«{title}» удалён из обязательных",
@@ -1116,6 +1227,118 @@ class GiveawayService:
             "max_user_id": self.settings.max_user_id,
             "top_referrers": top_referrers,
         }
+
+    # ── админка: администраторы ─────────────────────────────────────────────
+
+    @staticmethod
+    def _admin_entry(
+        uid: int, user: User | None, source: str, added_at: int | None, actor_id: int | None
+    ) -> dict[str, Any]:
+        return {
+            "id": uid,
+            "first_name": (user.first_name if user else "") or "",
+            "last_name": ((user.last_name or "") if user else ""),
+            "username": user.username if user else None,
+            "source": source,
+            "added_at": added_at,
+            "removable": source == "panel",
+            "is_self": actor_id is not None and uid == int(actor_id),
+        }
+
+    async def admin_list_admins(self, actor_id: int | None = None) -> dict[str, Any]:
+        async with self.sessions() as session:
+            rows = list(await session.scalars(select(Admin).order_by(Admin.created_at, Admin.telegram_id)))
+            env_ids = sorted(int(i) for i in self.settings.admin_ids)
+            panel_ids = [int(row.telegram_id) for row in rows]
+            ids = set(env_ids) | set(panel_ids)
+            users: dict[int, User] = {}
+            if ids:
+                result = await session.scalars(select(User).where(User.telegram_id.in_(ids)))
+                users = {int(u.telegram_id): u for u in result}
+            admins: list[dict[str, Any]] = []
+            for env_id in env_ids:
+                admins.append(self._admin_entry(env_id, users.get(env_id), "env", None, actor_id))
+            for row in rows:
+                uid = int(row.telegram_id)
+                admins.append(
+                    self._admin_entry(uid, users.get(uid), "panel", int(row.created_at), actor_id)
+                )
+            return {"admins": admins, "env_admin_ids": env_ids}
+
+    async def admin_add_admin(self, raw: str, actor_id: int) -> dict[str, Any]:
+        value = (raw or "").strip()
+        if not value:
+            raise ServiceError("Укажите Telegram ID или @username нового администратора", code="admin_required")
+        lower = value.lower()
+        for prefix in ("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "http://telegram.me/", "telegram.me/"):
+            if lower.startswith(prefix):
+                tail = value[len(prefix) :].split("?", 1)[0].split("/", 1)[0].strip()
+                value = "@" + tail.lstrip("@")
+                break
+
+        if value.lstrip("+").isdigit():
+            target_id = int(value.lstrip("+"))
+            if target_id <= 0:
+                raise ServiceError("Telegram ID должен быть положительным числом", code="bad_admin_ref")
+        elif value.startswith("@"):
+            nick = value[1:].strip()
+            if not USERNAME_RE.match(nick):
+                raise ServiceError("Некорректный @username", code="bad_admin_ref")
+            async with self.sessions() as session:
+                user = await session.scalar(select(User).where(func.lower(User.username) == nick.lower()))
+            if user is None:
+                raise ServiceError(
+                    f"Пользователь @{nick} ещё не открывал приложение. Попросите его открыть Mini App "
+                    "или добавьте администратора по числовому Telegram ID.",
+                    code="admin_user_not_found",
+                    status=404,
+                )
+            target_id = int(user.telegram_id)
+        else:
+            raise ServiceError(
+                "Укажите числовой Telegram ID (например, 123456789) или @username", code="bad_admin_ref"
+            )
+
+        if self.is_admin(target_id):
+            raise ServiceError("Этот пользователь уже администратор", code="admin_exists", status=409)
+
+        now = now_ts()
+        try:
+            async with self.sessions() as session:
+                async with session.begin():
+                    session.add(Admin(telegram_id=target_id, added_by=actor_id, created_at=now))
+        except IntegrityError as exc:
+            raise ServiceError("Этот пользователь уже администратор", code="admin_exists", status=409) from exc
+
+        self._extra_admins.add(target_id)
+        await self._send_safe(
+            target_id,
+            "🛡 Тебе выданы права администратора раздачи «Мишка».\n"
+            "Открой приложение и нажми «Админ» в шапке — там выдача мишек, каналы, статистика, администраторы и рассылка.",
+            reply_markup=self._app_button("🧸 Открыть раздачу"),
+        )
+        payload = await self.admin_list_admins(actor_id)
+        return {**payload, "message": "Администратор добавлен"}
+
+    async def admin_remove_admin(self, target_id: int, actor_id: int) -> dict[str, Any]:
+        target_id = int(target_id)
+        if target_id in self.settings.admin_ids:
+            raise ServiceError(
+                "Этого администратора нельзя снять из панели: он указан в ADMIN_IDS в настройках сервера.",
+                code="env_admin",
+                status=400,
+            )
+        if target_id == int(actor_id):
+            raise ServiceError("Нельзя снять с должности самого себя", code="cannot_remove_self", status=400)
+        async with self.sessions() as session:
+            async with session.begin():
+                admin = await session.get(Admin, target_id)
+                if admin is None:
+                    raise ServiceError("Администратор не найден", code="not_found", status=404)
+                await session.delete(admin)
+        self._extra_admins.discard(target_id)
+        payload = await self.admin_list_admins(actor_id)
+        return {**payload, "message": "Администратор снят"}
 
     # ── бот: команды ────────────────────────────────────────────────────────
 

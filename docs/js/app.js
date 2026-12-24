@@ -19,6 +19,7 @@
     refreshTimer: null,
     visited: {},
     missingIds: {},
+    pendingIds: {},
     copyTimer: null,
     authWarned: false,
     lastQualified: null,
@@ -201,10 +202,18 @@
     }
   }
 
+  function syncPendingIds(state) {
+    app.pendingIds = {};
+    ((state && state.pending_chat_ids) || []).forEach(function (id) {
+      app.pendingIds[String(id)] = 1;
+    });
+  }
+
   function onAuthSuccess(state) {
     app.state = state;
     loadVisited();
     app.missingIds = {};
+    syncPendingIds(state);
     app.lastQualified = null;
     updateAdminButton();
 
@@ -244,6 +253,7 @@
   function applyState(state) {
     var prevStatus = app.state ? app.state.status : null;
     app.state = state;
+    syncPendingIds(state);
     updateAdminButton();
     renderSubscribe();
     renderMain();
@@ -304,13 +314,26 @@
         var id = String(c.id);
         var visited = !!app.visited[id];
         var missing = !!app.missingIds[id];
+        var pending = !missing && !!app.pendingIds[id];
         var isChannel = c.type === "channel";
         var baseMeta = c.type_label || (isChannel ? "Канал" : "Чат");
-        var meta = missing ? "Не подписан" : visited ? "Ссылка открыта" : baseMeta;
-        var cls = "chat-item" + (visited && !missing ? " is-visited" : "") + (missing ? " is-missing" : "");
-        var cta = visited && !missing
-          ? icon("check") + '<span class="chat-item__cta-text">Открыто</span>'
-          : '<span class="chat-item__cta-text">' + (missing ? "Подписаться" : "Открыть") + "</span>" + icon("external");
+        var meta = missing
+          ? "Не подписан"
+          : pending
+            ? "Заявка на рассмотрении"
+            : visited
+              ? "Ссылка открыта"
+              : baseMeta;
+        var cls =
+          "chat-item" +
+          (missing ? " is-missing" : pending ? " is-pending" : visited ? " is-visited" : "");
+        var cta = missing
+          ? '<span class="chat-item__cta-text">Подписаться</span>' + icon("external")
+          : pending
+            ? icon("clock") + '<span class="chat-item__cta-text">Ждём</span>'
+            : visited
+              ? icon("check") + '<span class="chat-item__cta-text">Открыто</span>'
+              : '<span class="chat-item__cta-text">Открыть</span>' + icon("external");
         return (
           '<li><button type="button" class="' +
           cls +
@@ -373,6 +396,7 @@
     if (app.checking || !app.state) return;
     app.checking = true;
     app.missingIds = {};
+    app.pendingIds = {};
     hideCheckAlert();
     UI.haptic("light");
 
@@ -386,6 +410,10 @@
     try {
       var res = await API.check();
       applyState(res.state);
+      // Точный список заявок на рассмотрении из результата проверки.
+      (res.pending || []).forEach(function (p) {
+        app.pendingIds[String(p.id)] = 1;
+      });
 
       if (res.passed) {
         app.checking = false;
@@ -409,19 +437,43 @@
           icon("warning") + "<div><strong>Аккаунт слишком новый.</strong> Участвовать могут только аккаунты, зарегистрированные ранее.</div>",
           true
         );
+      } else if (res.reason === "pending_approval") {
+        var waiting = res.pending || [];
+        var waitingTitles = waiting.map(function (p) {
+          app.pendingIds[String(p.id)] = 1;
+          return "«" + esc(p.title) + "»";
+        });
+        renderSubscribe();
+        showCheckAlert(
+          "info",
+          icon("clock") +
+            "<div><strong>Заявка на рассмотрении.</strong> Ты отправил заявку на вступление в " +
+            waitingTitles.join(", ") +
+            ". Как только администратор канала её одобрит, нажми «Проверить» ещё раз.</div>",
+          true
+        );
       } else if (res.reason === "not_subscribed") {
         var missing = res.missing || [];
         var titles = missing.map(function (m) {
           app.missingIds[String(m.id)] = 1;
           return "«" + esc(m.title) + "»";
         });
+        var pendingTitles = (res.pending || []).map(function (p) {
+          app.pendingIds[String(p.id)] = 1;
+          return "«" + esc(p.title) + "»";
+        });
         renderSubscribe();
+        var pendingNote = pendingTitles.length
+          ? " В " + pendingTitles.join(", ") + " заявка ещё на рассмотрении — дождись одобрения администратора канала."
+          : "";
         showCheckAlert(
           "error",
           icon("warning") +
             "<div><strong>Подписка не подтверждена.</strong> Подпишись на " +
             titles.join(", ") +
-            " и нажми «Проверить» ещё раз.</div>",
+            " и нажми «Проверить» ещё раз." +
+            pendingNote +
+            "</div>",
           true
         );
       } else {
