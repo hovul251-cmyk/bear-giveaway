@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="520" viewBox="0 0 520 520" fill="none">
+  <!-- Обои в стиле светлой темы Telegram: лёгкие дудлы на пастельном фоне -->
+  <g stroke="#3d8fe8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.17">
+    <!-- облако -->
+    <path d="M58 112h66a19 19 0 0 0 3-37.7 27 27 0 0 0-51-8.3A23 23 0 0 0 58 112z"/>
+    <!-- бумажный самолётик -->
+    <path d="M290 96 364 62l-30 66-13-26z"/>
+    <path d="m321 102 43-40"/>
+    <!-- мордочка мишки -->
+    <g transform="rotate(-12 150 250)">
+      <circle cx="150" cy="254" r="44"/>
+      <circle cx="118" cy="212" r="16"/>
+      <circle cx="182" cy="212" r="16"/>
+      <ellipse cx="150" cy="268" rx="16" ry="12"/>
+      <path d="M150 280v5m0 0c-4 6-12 6-15 0m15 0c4 6 12 6 15 0"/>
+    </g>
+    <!-- сердце -->
+    <g transform="rotate(-10 100 430)">
+      <path d="M100 462c-34-24-44-46-28-58 12-8 26-2 32 11 6-13 20-19 32-11 16 12 6 34-28 58l-4 3z"/>
+    </g>
+    <!-- звонок / шарик -->
+    <g>
+      <ellipse cx="448" cy="408" rx="27" ry="33"/>
+      <path d="m442 441 6 10 6-10"/>
+      <path d="M448 451c6 14-8 18 2 32"/>
+    </g>
+  </g>
+
+  <g stroke="#ee9d2f" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.20">
+    <!-- лапка -->
+    <g transform="rotate(12 395 290)">
+      <ellipse cx="395" cy="304" rx="21" ry="17"/>
+      <circle cx="368" cy="278" r="9.5"/>
+      <circle cx="387" cy="264" r="9.5"/>
+      <circle cx="407" cy="265" r="9.5"/>
+      <circle cx="425" cy="281" r="9.5"/>
+    </g>
+    <!-- искра -->
+    <path d="M456 136c4 25 10 31 35 35-25 4-31 10-35 35-4-25-10-31-35-35 25-4 31-10 35-35z"/>
+    <!-- маленький конверт -->
+    <g transform="rotate(14 276 190)">
+      <rect x="252" y="174" width="48" height="34" rx="7"/>
+      <path d="m254 180 22 17 22-17"/>
+    </g>
+    <!-- звёздочка-плюс -->
+    <path d="M46 296v22m-11-11h22"/>
+    <path d="M254 478v20m-10-10h20"/>
+    <path d="M494 54v18m-9-9h18"/>
+  </g>
+
+  <g fill="#3d8fe8" opacity="0.16">
+    <!-- точки-горошины -->
+    <circle cx="222" cy="128" r="4.5"/>
+    <circle cx="238" cy="66" r="3"/>
+    <circle cx="32" cy="190" r="4"/>
+    <circle cx="300" cy="250" r="4.5"/>
+    <circle cx="248" cy="304" r="3"/>
+    <circle cx="352" cy="388" r="4"/>
+    <circle cx="180" cy="402" r="3.5"/>
+    <circle cx="504" cy="258" r="4"/>
+    <circle cx="486" cy="498" r="3.5"/>
+    <circle cx="150" cy="500" r="4"/>
+    <circle cx="330" cy="500" r="3"/>
+    <circle cx="18" cy="360" r="3"/>
+    <!-- глазки мишки -->
+    <g transform="rotate(-12 150 250)">
+      <circle cx="134" cy="246" r="4"/>
+      <circle cx="166" cy="246" r="4"/>
+    </g>
+  </g>
+
+  <g stroke="#28a97c" stroke-width="4.5" stroke-linecap="round" opacity="0.16">
+    <!-- волнистые линии -->
+    <path d="M20 252c10-8 20-8 30 0s20 8 30 0"/>
+    <path d="M356 176c10-8 20-8 30 0s20 8 30 0"/>
+    <path d="M196 356c10-8 20-8 30 0s20 8 30 0"/>
+    <path d="M290 434h30m-22 12h22"/>
+  </g>
+</svg>

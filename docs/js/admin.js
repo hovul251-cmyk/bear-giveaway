@@ -1,0 +1,841 @@
+/* Админ-панель: выдача мишек, каналы, статистика, рассылка. */
+(function () {
+  "use strict";
+
+  var UI = window.UI;
+  var API = window.API;
+  var icon = UI.icon;
+  var esc = UI.escapeHtml;
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+
+  var els = {};
+  var initialized = false;
+  var ctx = { onChange: null, onClose: null };
+  var activeTab = "bears";
+  var data = { bears: null, chats: null, stats: null, broadcast: null };
+  var bcDraft = "";
+  var broadcastTimer = null;
+  var bcJobId = null;
+  var lastFocus = null;
+
+  /* ── Вспомогательное ────────────────────────────────────────────────────── */
+
+  function fullName(u) {
+    var name = [u.first_name || "", u.last_name || ""].join(" ").trim();
+    return name || "Пользователь";
+  }
+
+  function handleLabel(u) {
+    var parts = [];
+    if (u.username) parts.push("@" + u.username);
+    parts.push("ID " + u.id);
+    return parts.join(" · ");
+  }
+
+  function loadingHtml() {
+    var row =
+      '<div class="skeleton-row"><span class="skeleton skeleton--avatar"></span><span class="skeleton-lines"><span class="skeleton skeleton--line" style="width:54%"></span><span class="skeleton skeleton--line skeleton--short"></span></span></div>';
+    return '<div class="admin-loading" role="status" aria-live="polite">' + row + row + row + '<span class="sr-only">Загружаем данные…</span></div>';
+  }
+
+  function emptyHtml(iconName, title, text) {
+    return (
+      '<div class="admin-empty"><span class="admin-empty__icon">' +
+      icon(iconName) +
+      "</span><strong>" +
+      esc(title) +
+      "</strong><p>" +
+      esc(text) +
+      "</p></div>"
+    );
+  }
+
+  function errorHtml(message) {
+    return (
+      '<div class="admin-empty admin-empty--error"><span class="admin-empty__icon">' +
+      icon("warning") +
+      "</span><strong>Не удалось загрузить</strong><p>" +
+      esc(message || "Попробуйте ещё раз") +
+      '</p><button type="button" class="btn btn--soft" data-action="retry">' +
+      icon("refresh") +
+      ' <span class="btn__label">Повторить</span></button></div>'
+    );
+  }
+
+  function notifyChange(action, id) {
+    if (typeof ctx.onChange === "function") {
+      try {
+        ctx.onChange(action, id);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function setBadge(count) {
+    if (!els.badge) return;
+    if (count > 0) {
+      els.badge.textContent = String(count);
+      els.badge.hidden = false;
+    } else {
+      els.badge.hidden = true;
+    }
+  }
+
+  function stopBroadcastPolling() {
+    if (broadcastTimer) {
+      clearInterval(broadcastTimer);
+      broadcastTimer = null;
+    }
+    bcJobId = null;
+  }
+
+  /* ── Мишки ──────────────────────────────────────────────────────────────── */
+
+  function renderBears() {
+    var panel = els.panels.bears;
+    var d = data.bears;
+    if (!d) return;
+    var ready = d.ready || [];
+    var issued = d.issued || [];
+    var html = "";
+
+    html += '<div class="admin-section">';
+    html +=
+      '<div class="admin-section__head"><h3>Пора выдать мишку</h3><span class="pill-count">' + ready.length + "</span></div>";
+    if (!ready.length) {
+      html += emptyHtml(
+        "inbox",
+        "Пока никому не пора выдавать мишку",
+        "Как только участник подтвердит подписку и пригласит нужное число друзей, он появится здесь — и бот пришлёт уведомление."
+      );
+    } else {
+      html += '<div class="user-list">';
+      ready.forEach(function (u) {
+        var meta = "Друзей: " + u.qualified_referrals + " из " + u.required_referrals;
+        if (u.qualified_at) meta += " · " + UI.formatDate(u.qualified_at);
+        html +=
+          '<article class="admin-user">' +
+          '<div class="avatar avatar--sm">' + esc(UI.initials(u.first_name, u.last_name)) + "</div>" +
+          '<div class="admin-user__info">' +
+          '<div class="admin-user__name">' + esc(fullName(u)) + "</div>" +
+          '<div class="admin-user__meta">' + esc(handleLabel(u)) + "</div>" +
+          '<div class="admin-user__meta admin-user__meta--ok">' + icon("users") + "<span>" + esc(meta) + "</span></div>" +
+          "</div>" +
+          '<button type="button" class="btn btn--primary btn--sm admin-user__btn" data-action="issue" data-id="' + u.id + '">' +
+          icon("gift") + '<span class="btn__label">Выдать мишку</span></button>' +
+          "</article>";
+      });
+      html += "</div>";
+    }
+    html += "</div>";
+
+    html += '<div class="admin-section">';
+    html +=
+      '<div class="admin-section__head"><h3>Мишка уже выдан</h3><span class="pill-count pill-count--muted">' + issued.length + "</span></div>";
+    if (!issued.length) {
+      html += emptyHtml("gift", "Пока никому не выдан", "Выданные мишки будут отображаться здесь. Выдачу можно отменить.");
+    } else {
+      html += '<div class="user-list">';
+      issued.forEach(function (u) {
+        var meta = "Друзей: " + u.qualified_referrals + " из " + u.required_referrals;
+        if (u.issued_at) meta += " · выдан " + UI.formatDate(u.issued_at);
+        html +=
+          '<article class="admin-user admin-user--issued">' +
+          '<div class="avatar avatar--sm avatar--green">' + esc(UI.initials(u.first_name, u.last_name)) + "</div>" +
+          '<div class="admin-user__info">' +
+          '<div class="admin-user__name">' + esc(fullName(u)) + ' <span class="tag tag--green">' + icon("check") + "выдан</span></div>" +
+          '<div class="admin-user__meta">' + esc(handleLabel(u)) + "</div>" +
+          '<div class="admin-user__meta">' + esc(meta) + "</div>" +
+          "</div>" +
+          '<button type="button" class="btn btn--ghost btn--sm admin-user__btn" data-action="revoke" data-id="' + u.id + '">' +
+          icon("refresh") + '<span class="btn__label">Отменить</span></button>' +
+          "</article>";
+      });
+      html += "</div>";
+    }
+    html += "</div>";
+
+    panel.innerHTML = html;
+    setBadge(ready.length);
+  }
+
+  async function loadBears() {
+    var panel = els.panels.bears;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getBears();
+      data.bears = res;
+      renderBears();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  async function refreshBadge() {
+    try {
+      var res = await API.admin.getBears();
+      data.bears = res;
+      setBadge((res.ready || []).length);
+      if (activeTab === "bears" && els.panels.bears.querySelector(".admin-loading")) renderBears();
+    } catch (err) {
+      /* тихо: бейдж не критичен */
+    }
+  }
+
+  function findBear(id) {
+    var list = [];
+    if (data.bears) list = (data.bears.ready || []).concat(data.bears.issued || []);
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].id) === String(id)) return list[i];
+    }
+    return null;
+  }
+
+  async function onIssueClick(btn) {
+    var id = btn.getAttribute("data-id");
+    var user = findBear(id);
+    var name = user ? fullName(user) : "пользователю";
+    var ok = await UI.confirm({
+      title: "Выдать мишку?",
+      text: "Отметить, что мишка выдан " + name + "? Пользователь получит уведомление в боте, а заявка переместится в список выданных.",
+      confirmText: "Выдать мишку",
+      icon: "gift",
+    });
+    if (!ok) return;
+    UI.setLoading(btn, true, "Выдаём…");
+    try {
+      var res = await API.admin.issueBear(id);
+      data.bears = res;
+      renderBears();
+      UI.toast(res.message || "Мишка отмечен как выданный", "success");
+      UI.haptic("success");
+      notifyChange("bear-issued", id);
+    } catch (err) {
+      UI.setLoading(btn, false);
+      UI.toast(err.message || "Не удалось выдать мишку", "error");
+    }
+  }
+
+  async function onRevokeClick(btn) {
+    var id = btn.getAttribute("data-id");
+    var user = findBear(id);
+    var name = user ? fullName(user) : "пользователя";
+    var ok = await UI.confirm({
+      title: "Отменить выдачу?",
+      text: name + " снова попадёт в список «Пора выдать мишку».",
+      confirmText: "Отменить выдачу",
+      cancelText: "Оставить",
+      danger: true,
+      icon: "refresh",
+    });
+    if (!ok) return;
+    UI.setLoading(btn, true, "Отменяем…");
+    try {
+      var res = await API.admin.revokeBear(id);
+      data.bears = res;
+      renderBears();
+      UI.toast(res.message || "Выдача отменена", "success");
+      notifyChange("bear-revoked", id);
+    } catch (err) {
+      UI.setLoading(btn, false);
+      UI.toast(err.message || "Не удалось отменить выдачу", "error");
+    }
+  }
+
+  /* ── Каналы и чаты ──────────────────────────────────────────────────────── */
+
+  function renderChats() {
+    var panel = els.panels.chats;
+    var chats = data.chats || [];
+    var html = "";
+
+    html +=
+      '<form class="admin-card form" id="addChatForm" novalidate>' +
+      '<div class="admin-section__head"><h3>Добавить канал или чат</h3></div>' +
+      '<div class="field"><label for="chatRef">Канал или чат</label>' +
+      '<input id="chatRef" name="chat" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="@username, числовой ID или ссылка t.me/…" maxlength="256" required></div>' +
+      '<div class="field"><label for="chatTitle">Название <span class="field__opt">необязательно</span></label>' +
+      '<input id="chatTitle" name="title" type="text" autocomplete="off" placeholder="Как показывать участникам" maxlength="120"></div>' +
+      '<div class="field"><label for="chatInvite">Ссылка-приглашение <span class="field__opt">для закрытого канала</span></label>' +
+      '<input id="chatInvite" name="invite_link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://t.me/+…" maxlength="512"></div>' +
+      '<div id="addChatAlert" class="alert alert--error" role="alert" hidden></div>' +
+      '<div class="form__foot"><p class="hint">Бот должен быть администратором канала или чата. Для публичного канала достаточно @username; для закрытого — числовой ID и ссылка-приглашение. После добавления всем участникам нужно заново нажать «Проверить».</p>' +
+      '<button type="submit" class="btn btn--primary" id="addChatSubmit">' + icon("plus") + '<span class="btn__label">Добавить</span></button></div>' +
+      "</form>";
+
+    html += '<div class="admin-section">';
+    html +=
+      '<div class="admin-section__head"><h3>Обязательные каналы и чаты</h3><span class="pill-count">' + chats.length + "</span></div>";
+    if (!chats.length) {
+      html += emptyHtml(
+        "inbox",
+        "Пока нет обязательных каналов",
+        "Пока список пуст, подписка считается подтверждённой автоматически. Добавьте первый канал или чат."
+      );
+    } else {
+      html += '<div class="chat-admin-list">';
+      chats.forEach(function (c) {
+        var isChannel = c.type === "channel";
+        var meta = c.type_label + (c.username ? " · @" + c.username : "");
+        html +=
+          '<article class="admin-chat">' +
+          '<span class="admin-chat__icon' + (isChannel ? " admin-chat__icon--channel" : "") + '">' + icon(isChannel ? "send" : "chat") + "</span>" +
+          '<div class="admin-chat__info">' +
+          '<div class="admin-chat__title">' + esc(c.title) + "</div>" +
+          '<div class="admin-chat__meta">' + esc(meta) + "</div>" +
+          (c.link
+            ? '<button type="button" class="link-btn" data-action="open-link" data-link="' + esc(c.link) + '">' + icon("link") + "<span>" + esc(c.link) + "</span></button>"
+            : "") +
+          "</div>" +
+          '<button type="button" class="icon-btn icon-btn--danger" data-action="delete-chat" data-pk="' + c.id + '" aria-label="Удалить ' + esc(c.title) + '">' + icon("trash") + "</button>" +
+          "</article>";
+      });
+      html += "</div>";
+    }
+    html += "</div>";
+
+    panel.innerHTML = html;
+  }
+
+  async function loadChats() {
+    var panel = els.panels.chats;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getChats();
+      data.chats = res.chats || [];
+      renderChats();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  function showFormError(form, message) {
+    var box = form.querySelector("#addChatAlert");
+    if (!box) {
+      UI.toast(message, "error");
+      return;
+    }
+    box.textContent = message;
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  async function onAddChatSubmit(form) {
+    var refInput = form.querySelector("#chatRef");
+    var titleInput = form.querySelector("#chatTitle");
+    var inviteInput = form.querySelector("#chatInvite");
+    var alertBox = form.querySelector("#addChatAlert");
+    var submit = form.querySelector("#addChatSubmit");
+
+    if (alertBox) alertBox.hidden = true;
+    var ref = refInput.value.trim();
+    var title = titleInput.value.trim();
+    var invite = inviteInput.value.trim();
+    if (!ref) {
+      showFormError(form, "Укажите @username, числовой ID или ссылку t.me/…");
+      refInput.focus();
+      return;
+    }
+
+    UI.setLoading(submit, true, "Проверяем в Telegram…");
+    try {
+      var payload = { chat: ref };
+      if (title) payload.title = title;
+      if (invite) payload.invite_link = invite;
+      var res = await API.admin.addChat(payload);
+      data.chats = res.chats || [];
+      renderChats();
+      UI.toast(res.note || "Канал добавлен", "success", { duration: 5500 });
+      UI.haptic("success");
+      notifyChange("chats-changed");
+    } catch (err) {
+      UI.setLoading(submit, false);
+      showFormError(form, err.message || "Не удалось добавить канал");
+      UI.haptic("error");
+    }
+  }
+
+  async function onDeleteChatClick(btn) {
+    var pk = btn.getAttribute("data-pk");
+    var chat = null;
+    (data.chats || []).forEach(function (c) {
+      if (String(c.id) === String(pk)) chat = c;
+    });
+    if (!chat) return;
+    var ok = await UI.confirm({
+      title: "Удалить канал из обязательных?",
+      text: "«" + chat.title + "» больше не нужно будет проверять. Участникам не придётся заново подтверждать подписку.",
+      confirmText: "Удалить",
+      cancelText: "Оставить",
+      danger: true,
+      icon: "trash",
+    });
+    if (!ok) return;
+    UI.setLoading(btn, true, "");
+    try {
+      var res = await API.admin.removeChat(pk);
+      data.chats = res.chats || [];
+      renderChats();
+      UI.toast(res.message || "Канал удалён", "success");
+      notifyChange("chats-changed");
+    } catch (err) {
+      UI.setLoading(btn, false);
+      UI.toast(err.message || "Не удалось удалить канал", "error");
+    }
+  }
+
+  /* ── Статистика ─────────────────────────────────────────────────────────── */
+
+  function statTile(iconName, label, value, tone, accent) {
+    return (
+      '<div class="stat-tile stat-tile--' + tone + (accent ? " stat-tile--accent" : "") + '">' +
+      '<span class="stat-tile__icon">' + icon(iconName) + "</span>" +
+      '<div class="stat-tile__value">' + esc(UI.formatNumber(value)) + "</div>" +
+      '<div class="stat-tile__label">' + esc(label) + "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderStats() {
+    var panel = els.panels.stats;
+    var s = data.stats;
+    if (!s) return;
+    var html = "";
+
+    html += '<div class="stat-grid">';
+    html += statTile("users", "Всего участников", s.total_users, "blue");
+    html += statTile("sparkles", "Новых сегодня", s.new_today, "violet");
+    html += statTile("checkCircle", "Подтвердили подписку", s.subscribed_users, "green");
+    html += statTile("gift", "Пора выдать мишку", s.ready_for_bear, "amber", s.ready_for_bear > 0);
+    html += statTile("crown", "Мишек выдано", s.issued_bears, "green");
+    html += statTile("link", "Засчитано друзей", s.qualified_referrals, "blue");
+    html += statTile("clock", "Ждут проверки", s.pending_referrals, "amber");
+    html += statTile("warning", "Снято друзей", s.invalid_referrals, "red");
+    html += statTile("bell", "Заблокировали бота", s.bot_blocked_users, "red");
+    html += "</div>";
+
+    html += '<div class="admin-section">';
+    html += '<div class="admin-section__head"><h3>Топ приглашающих</h3></div>';
+    var top = s.top_referrers || [];
+    if (!top.length) {
+      html += emptyHtml("users", "Пока нет засчитанных друзей", "Здесь появятся участники, которые пригласили больше всего друзей.");
+    } else {
+      html += '<ol class="top-list">';
+      top.forEach(function (u, index) {
+        var count = u.qualified_referrals;
+        html +=
+          '<li class="top-item">' +
+          '<span class="top-item__rank' + (index === 0 ? " top-item__rank--gold" : "") + '">' + (index + 1) + "</span>" +
+          '<div class="avatar avatar--sm">' + esc(UI.initials(u.first_name, u.last_name)) + "</div>" +
+          '<div class="top-item__info"><div class="top-item__name">' + esc(fullName(u)) + '</div><div class="top-item__meta">' + esc(handleLabel(u)) + "</div></div>" +
+          '<span class="top-item__count">' + esc(UI.formatNumber(count)) + " " + UI.plural(count, "друг", "друга", "друзей") + "</span>" +
+          "</li>";
+      });
+      html += "</ol>";
+    }
+    html += "</div>";
+
+    html += '<div class="admin-section">';
+    html += '<div class="admin-section__head"><h3>Параметры раздачи</h3></div>';
+    html += '<dl class="param-list">';
+    html +=
+      "<div><dt>Обязательных каналов и чатов</dt><dd>" + esc(UI.formatNumber(s.required_chats)) + "</dd></div>";
+    html += "<div><dt>Нужно пригласить друзей</dt><dd>" + esc(UI.formatNumber(s.required_referrals)) + "</dd></div>";
+    html +=
+      "<div><dt>Антифрод «не новорег»</dt><dd>" +
+      (s.max_user_id > 0 ? "ID меньше " + esc(UI.formatNumber(s.max_user_id)) : "выключен") +
+      "</dd></div>";
+    html += "</dl></div>";
+
+    panel.innerHTML = html;
+  }
+
+  async function loadStats() {
+    var panel = els.panels.stats;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getStats();
+      data.stats = res.stats || {};
+      renderStats();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  /* ── Рассылка ───────────────────────────────────────────────────────────── */
+
+  function jobProgress(job) {
+    if (!job || !job.total) return job && job.status === "done" ? 100 : 0;
+    return Math.max(0, Math.min(100, Math.round((job.processed / job.total) * 100)));
+  }
+
+  function renderJobHtml(job) {
+    if (!job) return "";
+    var percent = jobProgress(job);
+    var running = job.status === "running";
+    var html = '<div class="job ' + (running ? "job--running" : "job--done") + '">';
+    html +=
+      '<div class="job__head">' +
+      (running
+        ? '<span class="spinner spinner--blue" aria-hidden="true"></span><strong>Рассылка идёт…</strong>'
+        : '<span class="job__check">' + icon("check") + "</span><strong>Рассылка завершена</strong>") +
+      '<span class="job__percent">' + percent + "%</span>" +
+      "</div>";
+    html +=
+      '<div class="progress progress--sm"><span class="progress__fill' + (running ? " progress__fill--animated" : "") + '" style="width:' + percent + '%"></span></div>';
+    html +=
+      '<div class="job__stats">' +
+      '<span><b>' + esc(UI.formatNumber(job.processed)) + "</b> из " + esc(UI.formatNumber(job.total)) + " обработано</span>" +
+      '<span class="job__stat job__stat--ok"><b>' + esc(UI.formatNumber(job.sent)) + "</b> доставлено</span>" +
+      '<span class="job__stat job__stat--warn"><b>' + esc(UI.formatNumber(job.blocked)) + "</b> заблокировали бота</span>" +
+      '<span class="job__stat job__stat--err"><b>' + esc(UI.formatNumber(job.failed)) + "</b> с ошибкой</span>" +
+      "</div>";
+    if (!running && job.total === 0) {
+      html += '<p class="hint">Нет получателей: пока никто из участников не открывал приложение.</p>';
+    }
+    if (!running && job.finished_at) {
+      html += '<p class="hint">Завершено ' + esc(UI.formatDate(job.finished_at)) + " в " + esc(new Date(job.finished_at * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })) + ".</p>";
+    }
+    html += "</div>";
+    return html;
+  }
+
+  function updateBroadcastPreview() {
+    var text = document.getElementById("bcText");
+    if (!text) return;
+    bcDraft = text.value;
+    var countEl = document.getElementById("bcCount");
+    if (countEl) countEl.textContent = bcDraft.length + " / 4096";
+    var preview = document.getElementById("bcPreviewText");
+    if (preview) {
+      var clean = bcDraft.trim();
+      preview.textContent = clean || "Здесь появится текст твоего сообщения…";
+      preview.classList.toggle("is-empty", !clean);
+    }
+    var submit = document.getElementById("bcSubmit");
+    var running = !!(data.broadcast && data.broadcast.status === "running");
+    if (submit) submit.disabled = running || !bcDraft.trim();
+  }
+
+  function renderBroadcast() {
+    var panel = els.panels.broadcast;
+    var job = data.broadcast || null;
+    var running = !!(job && job.status === "running");
+    var html = "";
+
+    html +=
+      '<div class="admin-card form">' +
+      '<div class="admin-section__head"><h3>Сообщение всем участникам</h3></div>' +
+      '<div class="field"><label for="bcText">Текст сообщения</label>' +
+      '<textarea id="bcText" class="textarea" rows="5" maxlength="4096" placeholder="Например: 🧸 Друзья, розыгрыш уже идёт! Успей пригласить друзей и забери мишку."' + (running ? " disabled" : "") + ">" + esc(bcDraft) + "</textarea>" +
+      '<div class="field__foot"><span class="hint">К сообщению автоматически добавится кнопка «Открыть раздачу».</span><span class="char-count" id="bcCount">' + bcDraft.length + " / 4096</span></div></div>" +
+      '<div class="bc-preview"><div class="bc-preview__label">Предпросмотр</div>' +
+      '<div class="bc-bubble"><div class="bc-bubble__text" id="bcPreviewText"></div><div class="bc-bubble__btn">🧸 Открыть раздачу</div></div></div>' +
+      '<div class="form__foot"><p class="hint">Получат все участники, которые не блокировали бота (администраторы — исключение). Сообщения уходят с небольшой задержкой, чтобы Telegram не ограничил отправку.</p>' +
+      '<button type="button" class="btn btn--primary" id="bcSubmit" data-action="bc-start">' + icon("send") + '<span class="btn__label">Отправить всем</span></button></div>' +
+      "</div>";
+
+    html += '<div id="bcJob">' + renderJobHtml(job) + "</div>";
+    panel.innerHTML = html;
+    updateBroadcastPreview();
+    if (running && job) startBroadcastPolling(job.id);
+  }
+
+  async function loadBroadcast() {
+    var panel = els.panels.broadcast;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getCurrentBroadcast();
+      data.broadcast = res.job || null;
+      renderBroadcast();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  function startBroadcastPolling(jobId) {
+    if (broadcastTimer && bcJobId === jobId) return;
+    stopBroadcastPolling();
+    bcJobId = jobId;
+    broadcastTimer = setInterval(async function () {
+      if (!isOpen() || activeTab !== "broadcast") {
+        stopBroadcastPolling();
+        return;
+      }
+      try {
+        var res = await API.admin.getBroadcast(jobId);
+        var job = res.job;
+        data.broadcast = job;
+        if (job.status === "running") {
+          var jobEl = document.getElementById("bcJob");
+          if (jobEl) jobEl.innerHTML = renderJobHtml(job);
+          return;
+        }
+        stopBroadcastPolling();
+        if (activeTab === "broadcast") renderBroadcast();
+        UI.toast("Рассылка завершена: доставлено " + job.sent + " из " + job.total, job.failed > 0 ? "warn" : "success");
+        if (job.sent > 0) UI.haptic("success");
+      } catch (err) {
+        if (err && (err.status === 404 || err.status === 401 || err.status === 403)) {
+          stopBroadcastPolling();
+          data.broadcast = null;
+          if (activeTab === "broadcast") {
+            renderBroadcast();
+            UI.toast(err.status === 404 ? "Статус рассылки потерян: сервер перезапускался" : err.message, "warn");
+          }
+        }
+        /* сетевые ошибки — просто пробуем на следующем тике */
+      }
+    }, 650);
+  }
+
+  async function onStartBroadcastClick(btn) {
+    var text = bcDraft.trim();
+    if (!text) {
+      UI.toast("Введите текст сообщения", "warn");
+      var area = document.getElementById("bcText");
+      if (area) area.focus();
+      return;
+    }
+    if (data.broadcast && data.broadcast.status === "running") {
+      UI.toast("Рассылка уже идёт — дождитесь завершения", "info");
+      return;
+    }
+    var ok = await UI.confirm({
+      title: "Отправить рассылку?",
+      text: "Сообщение получат все участники, которые не блокировали бота. Отправка идёт с задержкой и может занять несколько минут.",
+      confirmText: "Отправить",
+      icon: "send",
+    });
+    if (!ok) return;
+    UI.setLoading(btn, true, "Запускаем…");
+    try {
+      var res = await API.admin.startBroadcast(text);
+      data.broadcast = res.job;
+      if (res.started) {
+        bcDraft = "";
+        UI.toast("Рассылка запущена", "success");
+        UI.haptic("success");
+        renderBroadcast();
+      } else {
+        UI.setLoading(btn, false);
+        UI.toast(res.message || "Рассылка уже идёт", "info");
+        renderBroadcast();
+      }
+    } catch (err) {
+      UI.setLoading(btn, false);
+      UI.toast(err.message || "Не удалось запустить рассылку", "error");
+    }
+  }
+
+  /* ── Загрузка вкладок и ошибки ──────────────────────────────────────────── */
+
+  function handleLoadError(err, panel) {
+    if (err && (err.status === 401 || err.status === 403)) {
+      UI.toast(err.message || "Доступ только для администраторов", "error");
+      close();
+      return;
+    }
+    panel.innerHTML = errorHtml(err && err.message);
+  }
+
+  function loadTab(tab) {
+    stopBroadcastPolling();
+    if (tab === "bears") return loadBears();
+    if (tab === "chats") return loadChats();
+    if (tab === "stats") return loadStats();
+    if (tab === "broadcast") return loadBroadcast();
+    return Promise.resolve();
+  }
+
+  function setActiveTabUi(tab) {
+    els.tabs.forEach(function (btn) {
+      var isActive = btn.getAttribute("data-tab") === tab;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
+    Object.keys(els.panels).forEach(function (name) {
+      els.panels[name].hidden = name !== tab;
+    });
+  }
+
+  function switchTab(tab) {
+    if (tab === activeTab) return;
+    stopBroadcastPolling();
+    activeTab = tab;
+    setActiveTabUi(tab);
+    els.body.scrollTop = 0;
+    loadTab(tab);
+    UI.haptic("select");
+  }
+
+  async function refreshCurrent() {
+    if (!isOpen()) return;
+    if (els.refreshBtn) {
+      els.refreshBtn.classList.remove("is-spinning");
+      void els.refreshBtn.offsetWidth;
+      els.refreshBtn.classList.add("is-spinning");
+    }
+    if (activeTab === "bears") await loadBears();
+    else if (activeTab === "chats") await loadChats();
+    else if (activeTab === "stats") await loadStats();
+    else if (activeTab === "broadcast") await loadBroadcast();
+    if (activeTab !== "bears") refreshBadge();
+  }
+
+  /* ── События ────────────────────────────────────────────────────────────── */
+
+  async function onAdminBodyClick(event) {
+    var actionEl = event.target.closest("[data-action]");
+    if (!actionEl) return;
+    var action = actionEl.getAttribute("data-action");
+    if (action === "issue") {
+      await onIssueClick(actionEl);
+    } else if (action === "revoke") {
+      await onRevokeClick(actionEl);
+    } else if (action === "delete-chat") {
+      await onDeleteChatClick(actionEl);
+    } else if (action === "open-link") {
+      UI.openLink(actionEl.getAttribute("data-link"));
+    } else if (action === "bc-start") {
+      await onStartBroadcastClick(actionEl);
+    } else if (action === "retry") {
+      loadTab(activeTab);
+    }
+  }
+
+  function onAdminBodySubmit(event) {
+    var form = event.target.closest("#addChatForm");
+    if (!form) return;
+    event.preventDefault();
+    onAddChatSubmit(form);
+  }
+
+  function onAdminBodyInput(event) {
+    if (event.target && event.target.id === "bcText") {
+      updateBroadcastPreview();
+    }
+  }
+
+  /* ── Открытие / закрытие ────────────────────────────────────────────────── */
+
+  function init() {
+    if (initialized) return;
+    initialized = true;
+    els = {
+      overlay: document.getElementById("adminOverlay"),
+      sheet: document.querySelector(".admin__sheet"),
+      body: document.getElementById("adminBody"),
+      refreshBtn: document.getElementById("adminRefresh"),
+      badge: document.getElementById("adminBearsBadge"),
+      tabs: Array.prototype.slice.call(document.querySelectorAll(".admin-tab")),
+      panels: {
+        bears: document.getElementById("panelBears"),
+        chats: document.getElementById("panelChats"),
+        stats: document.getElementById("panelStats"),
+        broadcast: document.getElementById("panelBroadcast"),
+      },
+    };
+    if (!els.overlay) return;
+
+    els.overlay.querySelectorAll("[data-admin-close]").forEach(function (node) {
+      node.addEventListener("click", function () {
+        close();
+      });
+    });
+    els.tabs.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchTab(btn.getAttribute("data-tab"));
+      });
+    });
+    if (els.refreshBtn) {
+      els.refreshBtn.addEventListener("click", function () {
+        refreshCurrent();
+      });
+    }
+    els.body.addEventListener("click", onAdminBodyClick);
+    els.body.addEventListener("submit", onAdminBodySubmit);
+    els.body.addEventListener("input", onAdminBodyInput);
+
+    if (tg && tg.BackButton && typeof tg.onEvent === "function") {
+      try {
+        tg.onEvent("backButtonClicked", function () {
+          if (isOpen()) close();
+        });
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function isOpen() {
+    return !!(els.overlay && !els.overlay.hidden);
+  }
+
+  function open(options) {
+    init();
+    options = options || {};
+    ctx.onChange = options.onChange || null;
+    ctx.onClose = options.onClose || null;
+    if (!els.overlay) return;
+    lastFocus = document.activeElement;
+    activeTab = activeTab || "bears";
+    setActiveTabUi(activeTab);
+    els.overlay.hidden = false;
+    document.body.classList.add("is-locked");
+    requestAnimationFrame(function () {
+      els.overlay.classList.add("is-open");
+    });
+    try {
+      if (tg && tg.BackButton && typeof tg.BackButton.show === "function") tg.BackButton.show();
+    } catch (e) {
+      /* ignore */
+    }
+    loadTab(activeTab);
+    if (activeTab !== "bears") refreshBadge();
+    setTimeout(function () {
+      var focusTarget = els.overlay.querySelector("[data-admin-close]");
+      if (focusTarget && isOpen()) {
+        try {
+          focusTarget.focus({ preventScroll: true });
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }, 60);
+  }
+
+  function close() {
+    if (!isOpen()) return;
+    stopBroadcastPolling();
+    els.overlay.classList.remove("is-open");
+    document.body.classList.remove("is-locked");
+    try {
+      if (tg && tg.BackButton && typeof tg.BackButton.hide === "function") tg.BackButton.hide();
+    } catch (e) {
+      /* ignore */
+    }
+    setTimeout(function () {
+      if (!els.overlay.classList.contains("is-open")) els.overlay.hidden = true;
+    }, 230);
+    if (lastFocus && typeof lastFocus.focus === "function") {
+      try {
+        lastFocus.focus({ preventScroll: true });
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    lastFocus = null;
+    var onClose = ctx.onClose;
+    ctx.onClose = null;
+    if (typeof onClose === "function") onClose();
+  }
+
+  window.AdminPanel = {
+    init: init,
+    open: open,
+    close: close,
+    isOpen: isOpen,
+  };
+})();

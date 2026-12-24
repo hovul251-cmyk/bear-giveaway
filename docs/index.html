@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#eef5fc">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Розыгрыш Telegram-мишки: подпишись на каналы, пригласи друзей и получи плюшевого мишку.">
+  <title>Мишка — розыгрыш Telegram-подарка</title>
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="apple-touch-icon" href="assets/bear-poster.webp">
+  <link rel="preload" href="assets/fonts/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/bear.webp" as="image" type="image/webp">
+  <link rel="stylesheet" href="css/styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <!-- Экран 1: красивый экран входа -->
+  <section id="screenSplash" class="screen screen--splash is-active" aria-labelledby="splashTitle">
+    <div class="splash">
+      <div class="splash__art" aria-hidden="true">
+        <span class="splash__ring splash__ring--1"></span>
+        <span class="splash__ring splash__ring--2"></span>
+        <span class="splash__ring splash__ring--3"></span>
+        <img class="splash__bear" src="assets/bear-poster.webp" width="256" height="256" alt="">
+      </div>
+      <p class="splash__eyebrow" data-icon="sparkles">Розыгрыш Telegram-мишки</p>
+      <h1 class="splash__title" id="splashTitle">Вход в раздачу</h1>
+      <p class="splash__subtitle" id="splashSubtitle">Секунду, открываем приложение…</p>
+      <div class="splash__loader" id="splashLoader" aria-hidden="true"><span></span><span></span><span></span></div>
+      <button id="splashRetry" class="btn btn--primary btn--lg" type="button" hidden>
+        <span class="btn__label">Попробовать снова</span>
+      </button>
+    </div>
+    <p class="splash__foot">Подпишись на каналы · пригласи друзей · забери мишку</p>
+  </section>
+
+  <!-- Экран 2: подписка на каналы и чаты -->
+  <section id="screenSubscribe" class="screen" aria-labelledby="subTitle" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand__icon" data-icon="bear" aria-hidden="true"></span>
+        <span class="brand__name">Мишка</span>
+      </div>
+      <div class="topbar__actions">
+        <button id="adminBtnSub" type="button" class="admin-btn" hidden>
+          <span data-icon="shield" aria-hidden="true"></span>
+          <span>Админ</span>
+        </button>
+        <span class="chip chip--step">Шаг 1 из 2</span>
+      </div>
+    </header>
+
+    <div class="card sub-card">
+      <div class="sub-card__head">
+        <span class="eyebrow">Условия участия</span>
+        <h1 id="subTitle">Подпишись на каналы</h1>
+        <p>Чтобы попасть в раздачу, подпишись на все каналы и чаты ниже. Затем нажми «Проверить» — бот по-настоящему проверит твою подписку.</p>
+      </div>
+
+      <div id="accountAlert" class="alert alert--warn" role="alert" hidden></div>
+
+      <ul id="chatsList" class="chat-list" aria-label="Обязательные каналы и чаты"></ul>
+      <p id="chatsEmpty" class="empty-note" hidden>Обязательных каналов пока нет — просто нажми «Проверить».</p>
+
+      <div id="checkAlert" class="alert" role="alert" hidden></div>
+
+      <button id="checkBtn" type="button" class="btn btn--primary btn--xl btn--block">
+        <span class="btn__spinner" aria-hidden="true"></span>
+        <span class="btn__label">Проверить</span>
+      </button>
+      <p class="hint hint--center">Друг засчитается только после того, как подпишется на все каналы и нажмёт «Проверить».</p>
+    </div>
+  </section>
+
+  <!-- Экран 3: основной экран розыгрыша -->
+  <section id="screenMain" class="screen" aria-label="Розыгрыш мишки" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand__icon" data-icon="bear" aria-hidden="true"></span>
+        <span class="brand__name">Мишка</span>
+      </div>
+      <div class="topbar__actions">
+        <button id="adminBtn" type="button" class="admin-btn" hidden>
+          <span data-icon="shield" aria-hidden="true"></span>
+          <span>Админ</span>
+        </button>
+        <div class="avatar" id="userAvatar" role="img" aria-label="Твой профиль">М</div>
+      </div>
+    </header>
+
+    <div id="mainContent" class="main-content">
+      <section class="hero card" id="hero" aria-labelledby="heroTitle">
+        <div class="hero__stage" aria-hidden="true">
+          <span class="hero__glow"></span>
+          <span class="hero__spark hero__spark--1"></span>
+          <span class="hero__spark hero__spark--2"></span>
+          <span class="hero__spark hero__spark--3"></span>
+          <span class="hero__spark hero__spark--4"></span>
+          <img class="hero__bear" src="assets/bear.webp" width="384" height="384" alt="" draggable="false">
+        </div>
+        <div class="status-pill" id="statusPill">
+          <span class="status-pill__icon" id="statusPillIcon" data-icon="sparkles" aria-hidden="true"></span>
+          <span id="statusPillText">Ты в раздаче</span>
+        </div>
+        <h1 class="hero__title" id="heroTitle">Позови друзей</h1>
+        <p class="hero__text" id="heroText"></p>
+      </section>
+
+      <section class="card progress-card" aria-labelledby="progressLabel">
+        <div class="progress-card__head">
+          <div>
+            <div class="label" id="progressLabel">Приглашено друзей</div>
+            <div class="counter">
+              <span id="friendsCount">0</span>
+              <span class="counter__of">из <span id="friendsNeed">0</span></span>
+            </div>
+          </div>
+          <div class="percent" id="progressPercent" aria-hidden="true">0%</div>
+        </div>
+        <div class="progress" id="progressBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Прогресс приглашения друзей">
+          <span class="progress__fill" id="progressFill"></span>
+        </div>
+        <p class="hint" id="progressHint"></p>
+        <div class="mini-stats" id="miniStats" hidden></div>
+      </section>
+
+      <section class="card ref-card" id="refCard" aria-labelledby="refLabel">
+        <div class="label" id="refLabel">Твоя ссылка для друзей</div>
+        <div class="ref-box">
+          <input id="refLink" class="ref-box__input" type="text" readonly aria-label="Реферальная ссылка">
+          <button id="copyBtn" type="button" class="btn btn--soft btn--copy">
+            <span class="btn__icon" data-icon="copy" aria-hidden="true"></span>
+            <span class="btn__label">Копировать</span>
+          </button>
+        </div>
+        <button id="shareBtn" type="button" class="btn btn--primary btn--lg btn--block">
+          <span class="btn__icon" data-icon="share" aria-hidden="true"></span>
+          <span class="btn__label">Поделиться с друзьями</span>
+        </button>
+        <p class="hint">Друг засчитается, когда подпишется на все каналы и нажмёт «Проверить». Если он выйдет из канала или заблокирует бота — друг снимется.</p>
+      </section>
+
+      <section id="subNotice" class="notice" hidden>
+        <span class="notice__icon" data-icon="warning" aria-hidden="true"></span>
+        <div class="notice__body">
+          <strong>Нужно подтвердить подписку</strong>
+          <p>Ты вышел из канала или администратор добавил новый. Подпишись на все каналы и нажми «Проверить».</p>
+        </div>
+        <button id="recheckBtn" type="button" class="btn btn--primary">Проверить подписки</button>
+      </section>
+
+      <section id="accountNotice" class="notice notice--danger" hidden>
+        <span class="notice__icon" data-icon="warning" aria-hidden="true"></span>
+        <div class="notice__body">
+          <strong>Аккаунт не проходит проверку</strong>
+          <p>Участвовать в раздаче могут только аккаунты, зарегистрированные достаточно давно. Этот аккаунт слишком новый.</p>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- Админ-панель -->
+  <div id="adminOverlay" class="admin" hidden>
+    <div class="admin__backdrop" data-admin-close></div>
+    <section class="admin__sheet" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
+      <header class="admin__head">
+        <button type="button" class="icon-btn" data-admin-close aria-label="Назад">
+          <span data-icon="back" aria-hidden="true"></span>
+        </button>
+        <div class="admin__titles">
+          <span class="eyebrow">Панель управления</span>
+          <h2 id="adminTitle">Админ-панель</h2>
+        </div>
+        <button type="button" class="icon-btn" id="adminRefresh" aria-label="Обновить данные">
+          <span data-icon="refresh" aria-hidden="true"></span>
+        </button>
+      </header>
+
+      <nav class="admin-tabs" role="tablist" aria-label="Разделы админ-панели">
+        <button type="button" class="admin-tab is-active" role="tab" aria-selected="true" data-tab="bears">
+          <span data-icon="gift" aria-hidden="true"></span><span>Мишки</span>
+          <span class="admin-tab__badge" id="adminBearsBadge" hidden>0</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="chats">
+          <span data-icon="send" aria-hidden="true"></span><span>Каналы</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="stats">
+          <span data-icon="chart" aria-hidden="true"></span><span>Статистика</span>
+        </button>
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="broadcast">
+          <span data-icon="bell" aria-hidden="true"></span><span>Рассылка</span>
+        </button>
+      </nav>
+
+      <div class="admin__body" id="adminBody">
+        <div class="admin-panel" data-panel="bears" role="tabpanel" id="panelBears"></div>
+        <div class="admin-panel" data-panel="chats" role="tabpanel" id="panelChats" hidden></div>
+        <div class="admin-panel" data-panel="stats" role="tabpanel" id="panelStats" hidden></div>
+        <div class="admin-panel" data-panel="broadcast" role="tabpanel" id="panelBroadcast" hidden></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Модалка подтверждения -->
+  <div id="modal" class="modal" hidden>
+    <div class="modal__backdrop" data-modal-cancel></div>
+    <div class="modal__dialog" role="alertdialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
+      <div class="modal__icon" id="modalIcon" aria-hidden="true"></div>
+      <h2 class="modal__title" id="modalTitle"></h2>
+      <p class="modal__text" id="modalText"></p>
+      <div class="modal__actions">
+        <button type="button" class="btn btn--ghost" id="modalCancel">Отмена</button>
+        <button type="button" class="btn btn--primary" id="modalConfirm">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <canvas id="confetti" class="confetti" aria-hidden="true"></canvas>
+
+  <noscript>
+    <div class="noscript">Для работы приложения включи JavaScript.</div>
+  </noscript>
+
+  <script src="js/config.js"></script>
+  <script src="js/api.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/admin.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

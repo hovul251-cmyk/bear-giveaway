@@ -1,0 +1,38 @@
+# Blueprint для Render (https://render.com/docs/blueprint-spec).
+# Бесплатный web-сервис на Docker: после 15 минут без запросов Render усыпляет
+# сервис, а при первом обращении поднимает его заново (30–60 секунд).
+# Для постоянного хранения данных на бесплатном тарифе укажите внешний
+# PostgreSQL (Neon, Supabase и т.п.) в DATABASE_URL — иначе SQLite-файл
+# будет потерян при пересборке/перезапуске.
+services:
+  - type: web
+    name: bear-giveaway
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: APP_SHORT_NAME
+        value: app
+      - key: BOT_USERNAME
+        sync: false
+      - key: REQUIRED_REFERRALS
+        value: "5"
+      - key: MAX_USER_ID
+        value: "8000000000"
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_ORIGINS
+        value: "*"
+      - key: RECONCILE_INTERVAL_MINUTES
+        value: "30"
+      - key: INIT_DATA_MAX_AGE_SECONDS
+        value: "86400"
+      - key: DEV_MODE
+        value: "false"
