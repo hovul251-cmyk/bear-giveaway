@@ -12,5 +12,5 @@
  *   index.html?demo=1&uid=123456 — произвольный демо-пользователь
  */
 window.BEAR_CONFIG = {
-  API_BASE_URL: "",
+  API_BASE_URL: "https://web-production-5f98aced.up.railway.app",
 };
