@@ -1593,29 +1593,26 @@ textarea {
 }
 
 .admin-tabs {
-  display: flex;
+  display: grid;
   flex: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   padding: 4px 16px 12px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.admin-tabs::-webkit-scrollbar {
-  display: none;
 }
 
 .admin-tab {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 14px;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 5px;
   border: 1px solid transparent;
   border-radius: 14px;
   background: transparent;
   color: var(--ink-2);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
@@ -1624,8 +1621,9 @@ textarea {
 }
 
 .admin-tab .icon {
-  width: 17px;
-  height: 17px;
+  flex: none;
+  width: 16px;
+  height: 16px;
 }
 
 .admin-tab:hover {
