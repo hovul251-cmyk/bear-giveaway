@@ -108,6 +108,35 @@
         <p class="hero__text" id="heroText"></p>
       </section>
 
+      <section class="card pay-card" id="paymentCard" aria-labelledby="payTitle" hidden>
+        <div class="pay-card__head">
+          <span class="eyebrow">Оплата участия</span>
+          <h2 id="payTitle">Оплати участие</h2>
+          <p>Чтобы получить реферальную ссылку и приглашать друзей, оплати участие удобным способом. После оплаты ссылка откроется автоматически.</p>
+        </div>
+        <div class="pay-options">
+          <button id="payStarsBtn" type="button" class="btn btn--primary btn--lg btn--block">
+            <span class="btn__spinner" aria-hidden="true"></span>
+            <span class="btn__icon" data-icon="star" aria-hidden="true"></span>
+            <span class="btn__label" id="payStarsLabel">Оплатить Stars</span>
+          </button>
+          <button id="payCryptoBtn" type="button" class="btn btn--soft btn--lg btn--block">
+            <span class="btn__spinner" aria-hidden="true"></span>
+            <span class="btn__icon" data-icon="sparkles" aria-hidden="true"></span>
+            <span class="btn__label" id="payCryptoLabel">Оплатить GRAM</span>
+          </button>
+        </div>
+        <div id="payAlert" class="alert" role="alert" hidden></div>
+        <div id="payPending" class="pay-pending" hidden>
+          <p class="hint" id="payPendingText">Счёт создан. Оплати его в открывшемся окне, затем нажми «Проверить оплату».</p>
+          <button id="payCheckBtn" type="button" class="btn btn--soft btn--block">
+            <span class="btn__spinner" aria-hidden="true"></span>
+            <span class="btn__label">Проверить оплату</span>
+          </button>
+        </div>
+        <p class="hint" id="payHint">Оплата подтверждается автоматически — реферальная ссылка появится сразу после зачисления.</p>
+      </section>
+
       <section class="card progress-card" aria-labelledby="progressLabel">
         <div class="progress-card__head">
           <div>
@@ -189,6 +218,9 @@
         <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="stats">
           <span data-icon="chart" aria-hidden="true"></span><span>Статистика</span>
         </button>
+        <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="settings">
+          <span data-icon="sliders" aria-hidden="true"></span><span>Настройки</span>
+        </button>
         <button type="button" class="admin-tab" role="tab" aria-selected="false" data-tab="admins">
           <span data-icon="shield" aria-hidden="true"></span><span>Админы</span>
         </button>
@@ -201,6 +233,7 @@
         <div class="admin-panel" data-panel="bears" role="tabpanel" id="panelBears"></div>
         <div class="admin-panel" data-panel="chats" role="tabpanel" id="panelChats" hidden></div>
         <div class="admin-panel" data-panel="stats" role="tabpanel" id="panelStats" hidden></div>
+        <div class="admin-panel" data-panel="settings" role="tabpanel" id="panelSettings" hidden></div>
         <div class="admin-panel" data-panel="admins" role="tabpanel" id="panelAdmins" hidden></div>
         <div class="admin-panel" data-panel="broadcast" role="tabpanel" id="panelBroadcast" hidden></div>
       </div>

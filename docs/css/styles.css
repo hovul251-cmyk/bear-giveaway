@@ -2694,3 +2694,156 @@ textarea {
 }
 
 
+
+/* ── Оплата участия ─────────────────────────────────────────────────────── */
+
+.pay-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+
+.pay-card__head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: center;
+}
+
+.pay-card__head h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.pay-card__head p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.pay-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pay-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--blue-soft);
+}
+
+.pay-pending .hint {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--blue-dark);
+}
+
+/* ── Переключатель и заметки в настройках ───────────────────────────────── */
+
+.switch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(20, 55, 105, 0.08);
+  border-radius: 16px;
+  background: #f7fafe;
+  cursor: pointer;
+}
+
+.switch-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.switch {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 28px;
+  margin-top: 1px;
+  border-radius: 999px;
+  background: rgba(20, 55, 105, 0.18);
+  transition: background 0.2s ease;
+}
+
+.switch__thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2px 5px rgba(20, 55, 105, 0.25);
+  transition: transform 0.2s ease;
+}
+
+.switch-input:checked + .switch {
+  background: var(--blue);
+}
+
+.switch-input:checked + .switch .switch__thumb {
+  transform: translateX(18px);
+}
+
+.switch-input:focus-visible + .switch {
+  box-shadow: 0 0 0 4px rgba(51, 144, 236, 0.2);
+}
+
+.switch-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+.switch-row__text strong {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.settings-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.settings-note .icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+}
+
+.settings-note--ok {
+  background: var(--green-soft);
+  color: var(--green-deep);
+}
+
+.settings-note--warn {
+  background: var(--amber-soft);
+  color: var(--amber-deep);
+}

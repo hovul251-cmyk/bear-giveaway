@@ -183,6 +183,21 @@
       return post("/api/check", {}, { timeout: 45000 });
     },
 
+    payment: {
+      createStars: function () {
+        return post("/api/payment/stars", {}, { timeout: 30000 });
+      },
+      createCrypto: function () {
+        return post("/api/payment/cryptobot", {}, { timeout: 30000 });
+      },
+      checkCrypto: function () {
+        return post("/api/payment/cryptobot/check", {}, { timeout: 30000 });
+      },
+      devConfirm: function () {
+        return post("/api/payment/dev-confirm", {});
+      },
+    },
+
     admin: {
       getBears: function () {
         return request("/api/admin/bears");
@@ -204,6 +219,12 @@
       },
       getStats: function () {
         return request("/api/admin/stats");
+      },
+      getSettings: function () {
+        return request("/api/admin/settings");
+      },
+      updateSettings: function (payload) {
+        return post("/api/admin/settings", payload);
       },
       getAdmins: function () {
         return request("/api/admin/admins");

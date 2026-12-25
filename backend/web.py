@@ -211,7 +211,58 @@ def create_app(
         passed = bool(payload.pop("ok", False))
         return _ok(passed=passed, **payload)
 
+    async def ensure_profile(ctx: AuthContext) -> None:
+        try:
+            await service.get_state(int(ctx.user["id"]))
+        except ServiceError as exc:
+            if exc.code != "not_found":
+                raise
+            await service.authenticate_user(ctx.user, ctx.start_param)
+
+    # ── оплата участия ──────────────────────────────────────────────────────
+
+    async def payment_stars(request: web.Request) -> web.Response:
+        ctx = await authenticate_request(request)
+        await ensure_profile(ctx)
+        result = await service.create_stars_invoice(int(ctx.user["id"]))
+        return _ok(**result)
+
+    async def payment_cryptobot(request: web.Request) -> web.Response:
+        ctx = await authenticate_request(request)
+        await ensure_profile(ctx)
+        result = await service.create_cryptobot_invoice(int(ctx.user["id"]))
+        return _ok(**result)
+
+    async def payment_cryptobot_check(request: web.Request) -> web.Response:
+        ctx = await authenticate_request(request)
+        await ensure_profile(ctx)
+        result = await service.check_cryptobot_payments(int(ctx.user["id"]))
+        return _ok(**result)
+
+    async def payment_dev_confirm(request: web.Request) -> web.Response:
+        if not settings.dev_mode:
+            raise ApiError("Доступно только в демо-режиме", code="not_found", status=404)
+        ctx = await authenticate_request(request)
+        await ensure_profile(ctx)
+        result = await service.dev_confirm_payment(int(ctx.user["id"]))
+        return _ok(**result)
+
     # ── админка ─────────────────────────────────────────────────────────────
+
+    async def admin_settings(request: web.Request) -> web.Response:
+        await require_admin(request)
+        return _ok(settings=await service.admin_get_settings())
+
+    async def admin_update_settings(request: web.Request) -> web.Response:
+        await require_admin(request)
+        data = await _read_json(request)
+        fields: dict[str, Any] = {}
+        for key in ("required_referrals", "payments_enabled", "price_stars", "price_gram"):
+            if key in data:
+                fields[key] = data[key]
+        payload = await service.admin_update_settings(**fields)
+        message = payload.pop("message", "Настройки сохранены")
+        return _ok(settings=payload, message=message)
 
     async def admin_bears(request: web.Request) -> web.Response:
         await require_admin(request)
@@ -341,6 +392,13 @@ def create_app(
     app.router.add_get("/api/state", api_state)
     app.router.add_post("/api/check", api_check)
 
+    app.router.add_post("/api/payment/stars", payment_stars)
+    app.router.add_post("/api/payment/cryptobot", payment_cryptobot)
+    app.router.add_post("/api/payment/cryptobot/check", payment_cryptobot_check)
+    app.router.add_post("/api/payment/dev-confirm", payment_dev_confirm)
+
+    app.router.add_get("/api/admin/settings", admin_settings)
+    app.router.add_post("/api/admin/settings", admin_update_settings)
     app.router.add_get("/api/admin/bears", admin_bears)
     app.router.add_post("/api/admin/bears/issue", admin_issue)
     app.router.add_post("/api/admin/bears/revoke", admin_revoke)

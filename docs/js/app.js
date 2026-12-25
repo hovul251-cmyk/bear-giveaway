@@ -23,6 +23,9 @@
     copyTimer: null,
     authWarned: false,
     lastQualified: null,
+    paymentBusy: null,
+    payPendingProvider: null,
+    payPollTimer: null,
   };
 
   var els = {};
@@ -62,6 +65,9 @@
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible" && app.state && app.view !== "splash") {
         refreshState();
+        if (app.payPendingProvider === "crypto" && app.state && app.state.payment_required) {
+          checkCryptoPaymentSilent();
+        }
       }
     });
   }
@@ -108,6 +114,14 @@
       "refLink",
       "copyBtn",
       "shareBtn",
+      "paymentCard",
+      "payStarsBtn",
+      "payCryptoBtn",
+      "payAlert",
+      "payPending",
+      "payPendingText",
+      "payCheckBtn",
+      "payHint",
     ].forEach(function (id) {
       els[id] = $(id);
     });
@@ -580,6 +594,16 @@
       title = "Проверь подписку";
       text = "Ты вышел из канала или администратор добавил новый. Подпишись снова и нажми «Проверить».";
       hint = "Подтверди подписку на все каналы, чтобы участвовать дальше.";
+    } else if (s.payment_required) {
+      pill = { text: "Нужна оплата участия", icon: "star", cls: "status-pill--amber" };
+      title = "Оплати участие";
+      text =
+        "Оплати " +
+        esc(s.price_stars) +
+        " ⭐ Telegram Stars или " +
+        esc(s.price_gram) +
+        " GRAM через CryptoBot — и получи реферальную ссылку.";
+      hint = "Реферальная ссылка откроется сразу после оплаты.";
     } else if (remaining > 0) {
       title = qualified === 0 ? "Позови друзей" : "Ты в шаге от мишки";
       text = "Пригласи ещё " + remaining + " " + UI.plural(remaining, "друга", "друга", "друзей") + " по своей ссылке — и мишка твой.";
@@ -622,15 +646,251 @@
     els.miniStats.innerHTML = chips;
     els.miniStats.hidden = !chips;
 
+    var paymentRequired = !!s.payment_required;
     var link = s.referral_link || "";
     if (els.refLink.value !== link) els.refLink.value = link;
     els.refLink.placeholder = link ? "" : "Ссылка пока недоступна";
-    els.refCard.hidden = !s.account_ok;
+    els.refCard.hidden = !s.account_ok || paymentRequired;
     els.copyBtn.disabled = !link;
     els.shareBtn.disabled = !link;
 
     els.subNotice.hidden = !(!s.issued_bear && s.account_ok && !s.subscriptions_ok);
     els.accountNotice.hidden = !(!s.account_ok && !s.issued_bear);
+
+    renderPayment(s);
+  }
+
+  /* ── Оплата участия ─────────────────────────────────────────────────────── */
+
+  function renderPayment(s) {
+    if (!els.paymentCard) return;
+    var required = !!s.payment_required;
+    els.paymentCard.hidden = !required;
+    if (!required) {
+      stopPayPolling();
+      app.payPendingProvider = null;
+      if (els.payPending) els.payPending.hidden = true;
+      hidePayAlert();
+      return;
+    }
+
+    var stars = Number(s.price_stars || 0);
+    var gram = String(s.price_gram || "0");
+    var starsLabel = els.payStarsBtn.querySelector(".btn__label");
+    var cryptoLabel = els.payCryptoBtn.querySelector(".btn__label");
+    if (starsLabel) starsLabel.textContent = "Оплатить " + stars + " ⭐ Telegram Stars";
+    if (cryptoLabel) cryptoLabel.textContent = "Оплатить " + gram + " GRAM (CryptoBot)";
+
+    var cryptoOk = !!s.cryptobot_available;
+    els.payStarsBtn.disabled = !!app.paymentBusy;
+    els.payCryptoBtn.disabled = !!app.paymentBusy || !cryptoOk;
+    els.payCryptoBtn.title = cryptoOk ? "" : "CryptoBot пока не настроен администратором";
+    if (els.payHint) {
+      els.payHint.textContent = cryptoOk
+        ? "Оплата подтверждается автоматически — реферальная ссылка появится сразу после зачисления."
+        : "Оплата через CryptoBot пока не настроена — доступна оплата звёздами Telegram.";
+    }
+  }
+
+  function showPayAlert(type, html) {
+    if (!els.payAlert) return;
+    els.payAlert.className = "alert alert--" + (type === "error" ? "error" : type === "warn" ? "warn" : "info");
+    els.payAlert.innerHTML = html;
+    els.payAlert.hidden = false;
+  }
+
+  function hidePayAlert() {
+    if (!els.payAlert) return;
+    els.payAlert.hidden = true;
+    els.payAlert.innerHTML = "";
+  }
+
+  function stopPayPolling() {
+    if (app.payPollTimer) {
+      clearInterval(app.payPollTimer);
+      app.payPollTimer = null;
+    }
+  }
+
+  async function checkCryptoPaymentSilent() {
+    if (app.paymentBusy) return;
+    try {
+      var res = await API.payment.checkCrypto();
+      if (res && res.paid) {
+        stopPayPolling();
+        if (res.state) applyState(res.state);
+        else await refreshState();
+        UI.toast("Оплата получена! Ссылка открыта.", "success");
+        UI.haptic("success");
+      } else if (res && res.status === "expired") {
+        stopPayPolling();
+        if (els.payPending) els.payPending.hidden = true;
+        showPayAlert("warn", "Счёт истёк. Создай новый счёт и оплати снова.");
+      }
+    } catch (e) {
+      /* сетевые ошибки игнорируем — попробуем на следующем тике */
+    }
+  }
+
+  function startPayPolling() {
+    if (app.payPollTimer) return;
+    var startedAt = Date.now();
+    app.payPollTimer = setInterval(function () {
+      if (!app.state || !app.state.payment_required) {
+        stopPayPolling();
+        return;
+      }
+      if (document.visibilityState !== "visible" || app.view !== "main") return;
+      if (Date.now() - startedAt > 5 * 60 * 1000) {
+        stopPayPolling();
+        return;
+      }
+      if (app.paymentBusy) return;
+      if (app.payPendingProvider === "crypto" && !API.demoMode) {
+        checkCryptoPaymentSilent();
+      } else {
+        refreshState();
+      }
+    }, 5000);
+  }
+
+  async function onPayStarsClick() {
+    if (app.paymentBusy || !app.state || !app.state.payment_required) return;
+    hidePayAlert();
+    UI.haptic("light");
+    app.paymentBusy = "stars";
+    var btn = els.payStarsBtn;
+    UI.setLoading(btn, true, "Создаём счёт…");
+    if (els.payCryptoBtn) els.payCryptoBtn.disabled = true;
+    try {
+      var res = await API.payment.createStars();
+      UI.setLoading(btn, false);
+      app.paymentBusy = null;
+      renderPayment(app.state);
+      if (res.already_paid) {
+        await refreshState();
+        UI.toast("Оплата уже получена", "success");
+        return;
+      }
+      var url = res.invoice_url || "";
+      els.payPending.hidden = false;
+      els.payPendingProvider = "stars";
+      if (API.demoMode) {
+        els.payCheckBtn.hidden = false;
+        els.payPendingText.textContent =
+          "Демо-режим: нажми «Проверить оплату», чтобы имитировать успешную оплату Telegram Stars.";
+        startPayPolling();
+        return;
+      }
+      if (tg && typeof tg.openInvoice === "function" && url) {
+        els.payPending.hidden = true;
+        UI.haptic("light");
+        tg.openInvoice(url, function (status) {
+          if (status === "paid") {
+            UI.toast("Оплата получена! Обновляем…", "success");
+            setTimeout(refreshState, 400);
+            setTimeout(refreshState, 1600);
+          } else if (status === "failed") {
+            showPayAlert("error", "Оплата не прошла. Попробуй ещё раз или выбери другой способ.");
+          } else if (status === "cancelled") {
+            showPayAlert("info", "Оплата отменена. Можно попробовать снова.");
+          }
+        });
+      } else {
+        els.payCheckBtn.hidden = true;
+        els.payPendingText.textContent =
+          "Оплати счёт в Telegram Stars в открывшемся окне, затем вернись сюда — ссылка появится автоматически.";
+        if (url) UI.openLink(url);
+        startPayPolling();
+      }
+    } catch (err) {
+      app.paymentBusy = null;
+      UI.setLoading(btn, false);
+      renderPayment(app.state);
+      UI.haptic("error");
+      showPayAlert("error", icon("warning") + "<div>" + esc((err && err.message) || "Не удалось создать счёт") + "</div>");
+    }
+  }
+
+  async function onPayCryptoClick() {
+    if (app.paymentBusy || !app.state || !app.state.payment_required) return;
+    if (!app.state.cryptobot_available) {
+      showPayAlert("warn", "Оплата через CryptoBot пока не настроена администратором.");
+      return;
+    }
+    hidePayAlert();
+    UI.haptic("light");
+    app.paymentBusy = "crypto";
+    var btn = els.payCryptoBtn;
+    UI.setLoading(btn, true, "Создаём счёт…");
+    if (els.payStarsBtn) els.payStarsBtn.disabled = true;
+    try {
+      var res = await API.payment.createCrypto();
+      UI.setLoading(btn, false);
+      app.paymentBusy = null;
+      renderPayment(app.state);
+      if (res.already_paid) {
+        await refreshState();
+        UI.toast("Оплата уже получена", "success");
+        return;
+      }
+      els.payPending.hidden = false;
+      els.payCheckBtn.hidden = false;
+      app.payPendingProvider = "crypto";
+      if (API.demoMode) {
+        els.payPendingText.textContent =
+          "Демо-режим: нажми «Проверить оплату», чтобы имитировать успешную оплату через CryptoBot.";
+      } else {
+        els.payPendingText.textContent =
+          "Счёт в CryptoBot создан. Оплати его в открывшемся окне, затем нажми «Проверить оплату».";
+        if (res.pay_url) UI.openLink(res.pay_url);
+      }
+      startPayPolling();
+    } catch (err) {
+      app.paymentBusy = null;
+      UI.setLoading(btn, false);
+      renderPayment(app.state);
+      UI.haptic("error");
+      showPayAlert("error", icon("warning") + "<div>" + esc((err && err.message) || "Не удалось создать счёт") + "</div>");
+    }
+  }
+
+  async function onPayCheckClick() {
+    if (app.paymentBusy || !app.state || !app.state.payment_required) return;
+    hidePayAlert();
+    UI.haptic("light");
+    app.paymentBusy = "check";
+    var btn = els.payCheckBtn;
+    UI.setLoading(btn, true, "Проверяем оплату…");
+    try {
+      var res;
+      if (API.demoMode) {
+        res = await API.payment.devConfirm();
+      } else {
+        res = await API.payment.checkCrypto();
+      }
+      UI.setLoading(btn, false);
+      app.paymentBusy = null;
+      if (res && res.paid) {
+        stopPayPolling();
+        if (res.state) applyState(res.state);
+        else await refreshState();
+        if (res.state && res.state.payment_required) renderPayment(res.state);
+        UI.toast("Оплата получена! Ссылка открыта.", "success");
+        UI.haptic("success");
+      } else if (res && res.status === "expired") {
+        stopPayPolling();
+        els.payPending.hidden = true;
+        showPayAlert("warn", "Счёт истёк. Создай новый счёт и оплати снова.");
+      } else {
+        showPayAlert("info", "Оплата пока не поступила. Если ты только что оплатил, подожди несколько секунд и нажми ещё раз.");
+      }
+    } catch (err) {
+      app.paymentBusy = null;
+      UI.setLoading(btn, false);
+      UI.haptic("error");
+      showPayAlert("error", icon("warning") + "<div>" + esc((err && err.message) || "Не удалось проверить оплату") + "</div>");
+    }
   }
 
   async function onCopyClick() {
@@ -690,7 +950,7 @@
     window.AdminPanel.open({
       onChange: function (action, id) {
         if (!app.state) return;
-        if (action === "chats-changed") {
+        if (action === "chats-changed" || action === "settings-changed") {
           refreshState();
         } else if ((action === "bear-issued" || action === "bear-revoked") && String(id) === String(app.state.user.id)) {
           refreshState();
@@ -709,6 +969,9 @@
     els.chatsList.addEventListener("click", onChatsListClick);
     els.copyBtn.addEventListener("click", onCopyClick);
     els.shareBtn.addEventListener("click", onShareClick);
+    if (els.payStarsBtn) els.payStarsBtn.addEventListener("click", onPayStarsClick);
+    if (els.payCryptoBtn) els.payCryptoBtn.addEventListener("click", onPayCryptoClick);
+    if (els.payCheckBtn) els.payCheckBtn.addEventListener("click", onPayCheckClick);
     els.recheckBtn.addEventListener("click", onRecheckClick);
     els.adminBtn.addEventListener("click", openAdmin);
     if (els.adminBtnSub) els.adminBtnSub.addEventListener("click", openAdmin);

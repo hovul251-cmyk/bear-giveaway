@@ -17,7 +17,13 @@ from .telegram import (
 
 log = logging.getLogger(__name__)
 
-ALLOWED_UPDATES = ["message", "my_chat_member", "chat_member", "chat_join_request"]
+ALLOWED_UPDATES = [
+    "message",
+    "my_chat_member",
+    "chat_member",
+    "chat_join_request",
+    "pre_checkout_query",
+]
 
 
 class BotRunner:
@@ -45,9 +51,14 @@ class BotRunner:
         try:
             if "message" in update:
                 message = update["message"] or {}
-                text = str(message.get("text") or "")
-                if text.startswith("/start") or text.startswith("/help"):
-                    await self.service.handle_bot_start(message)
+                if message.get("successful_payment"):
+                    await self.service.handle_successful_payment(message)
+                else:
+                    text = str(message.get("text") or "")
+                    if text.startswith("/start") or text.startswith("/help"):
+                        await self.service.handle_bot_start(message)
+            elif "pre_checkout_query" in update:
+                await self.service.handle_pre_checkout_query(update["pre_checkout_query"] or {})
             elif "my_chat_member" in update:
                 await self.service.handle_my_chat_member_update(update["my_chat_member"] or {})
             elif "chat_member" in update:

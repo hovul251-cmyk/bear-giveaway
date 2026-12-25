@@ -96,6 +96,11 @@ class Settings:
     app_short_name: str = "app"
     bot_username: str = ""
     required_referrals: int = 5
+    payments_enabled: bool = False
+    price_stars: int = 50
+    price_gram: str = "1"
+    cryptobot_token: str = ""
+    cryptobot_asset: str = "TON"
     max_user_id: int = 8_000_000_000
     host: str = "0.0.0.0"
     port: int = 8080
@@ -128,6 +133,11 @@ class Settings:
             app_short_name=(os.getenv("APP_SHORT_NAME") or "app").strip().lstrip("/") or "app",
             bot_username=(os.getenv("BOT_USERNAME") or "").strip().lstrip("@"),
             required_referrals=max(1, _parse_int(os.getenv("REQUIRED_REFERRALS"), 5)),
+            payments_enabled=_parse_bool(os.getenv("PAYMENTS_ENABLED"), False),
+            price_stars=max(1, _parse_int(os.getenv("PRICE_STARS"), 50)),
+            price_gram=(os.getenv("PRICE_GRAM") or "1").strip() or "1",
+            cryptobot_token=(os.getenv("CRYPTOBOT_TOKEN") or "").strip(),
+            cryptobot_asset=(os.getenv("CRYPTOBOT_ASSET") or "TON").strip().upper() or "TON",
             max_user_id=max(0, _parse_int(os.getenv("MAX_USER_ID"), 8_000_000_000)),
             host=(os.getenv("HOST") or "0.0.0.0").strip(),
             port=_parse_int(os.getenv("PORT"), 8080),

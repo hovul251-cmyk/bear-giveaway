@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest_asyncio
 
 from backend.config import Settings
+from backend.cryptobot import InMemoryCryptoBotClient
 from backend.db import create_engine_and_sessionmaker, init_db
 from backend.services import GiveawayService
 from backend.telegram import InMemoryTelegramClient
@@ -40,8 +41,11 @@ async def env(tmp_path: Path):
     engine, sessions = create_engine_and_sessionmaker(settings)
     await init_db(engine)
     tg = InMemoryTelegramClient()
-    service = GiveawayService(settings, sessions, tg)
-    ctx = SimpleNamespace(settings=settings, engine=engine, sessions=sessions, tg=tg, service=service)
+    crypto = InMemoryCryptoBotClient(asset=settings.cryptobot_asset)
+    service = GiveawayService(settings, sessions, tg, crypto=crypto)
+    ctx = SimpleNamespace(
+        settings=settings, engine=engine, sessions=sessions, tg=tg, crypto=crypto, service=service
+    )
     yield ctx
     await engine.dispose()
 

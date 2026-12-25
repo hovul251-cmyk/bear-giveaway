@@ -13,6 +13,7 @@ from aiohttp import web
 from .bot import BotRunner
 from .broadcast import BroadcastManager
 from .config import Settings
+from .cryptobot import CryptoBotClient, InMemoryCryptoBotClient
 from .db import create_engine_and_sessionmaker, init_db
 from .services import GiveawayService
 from .telegram import InMemoryTelegramClient, TelegramClient
@@ -54,14 +55,18 @@ async def run(settings: Settings) -> None:
         if settings.dev_mode:
             log.warning("DEV_MODE включён: вход без Telegram, Telegram API подменён. НЕ используйте на продакшене!")
             tg: TelegramClient | InMemoryTelegramClient = InMemoryTelegramClient()
-            service = GiveawayService(settings, sessions, tg)
+            crypto = InMemoryCryptoBotClient(asset=settings.cryptobot_asset or "TON")
+            service = GiveawayService(settings, sessions, tg, crypto=crypto)
         else:
             http_session = aiohttp.ClientSession()
             tg = TelegramClient(settings.bot_token, http_session)
             me = await tg.get_me()
-            service = GiveawayService(settings, sessions, tg)
+            crypto = CryptoBotClient(settings.cryptobot_token, http_session)
+            service = GiveawayService(settings, sessions, tg, crypto=crypto)
             service.bot_username = settings.bot_username or tg.username
             log.info("Бот: @%s (id=%s)", service.bot_username, tg.bot_id)
+            if not settings.cryptobot_token:
+                log.warning("CRYPTOBOT_TOKEN не задан — оплата через CryptoBot будет недоступна (Stars работает).")
 
         await service.load_admins()
 

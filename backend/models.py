@@ -100,3 +100,35 @@ class JoinRequest(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     created_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)
+
+
+class AppSetting(Base):
+    """Настройки раздачи из админ-панели (key-value, чтобы не делать миграции колонок)."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)
+
+
+class Payment(Base):
+    """Счёт на оплату участия (Telegram Stars или CryptoBot)."""
+
+    __tablename__ = "payments"
+    __table_args__ = (Index("ix_payments_user_status", "user_id", "status"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.telegram_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # stars — Telegram Stars (XTR), cryptobot — CryptoBot (TON/GRAM).
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False)
+    # pending — счёт создан; paid — оплачен; canceled — ошибка/отмена; expired — истёк.
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    payload: Mapped[str] = mapped_column(String(256), default="", nullable=False)
+    external_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now_ts, nullable=False)
+    paid_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

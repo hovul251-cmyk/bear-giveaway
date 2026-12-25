@@ -12,7 +12,7 @@
   var initialized = false;
   var ctx = { onChange: null, onClose: null };
   var activeTab = "bears";
-  var data = { bears: null, chats: null, stats: null, admins: null, broadcast: null };
+  var data = { bears: null, chats: null, stats: null, admins: null, settings: null, broadcast: null };
   var bcDraft = "";
   var broadcastTimer = null;
   var bcJobId = null;
@@ -409,6 +409,7 @@
     html += statTile("checkCircle", "Подтвердили подписку", s.subscribed_users, "green");
     html += statTile("gift", "Пора выдать мишку", s.ready_for_bear, "amber", s.ready_for_bear > 0);
     html += statTile("crown", "Мишек выдано", s.issued_bears, "green");
+    html += statTile("star", "Оплатили участие", s.paid_users || 0, "violet");
     html += statTile("link", "Засчитано друзей", s.qualified_referrals, "blue");
     html += statTile("clock", "Ждут проверки", s.pending_referrals, "amber");
     html += statTile("warning", "Снято друзей", s.invalid_referrals, "red");
@@ -443,6 +444,12 @@
       "<div><dt>Обязательных каналов и чатов</dt><dd>" + esc(UI.formatNumber(s.required_chats)) + "</dd></div>";
     html += "<div><dt>Нужно пригласить друзей</dt><dd>" + esc(UI.formatNumber(s.required_referrals)) + "</dd></div>";
     html +=
+      "<div><dt>Оплата участия</dt><dd>" +
+      (s.payments_enabled
+        ? "включена · " + esc(String(s.price_stars)) + " ⭐ или " + esc(String(s.price_gram)) + " GRAM"
+        : "выключена") +
+      "</dd></div>";
+    html +=
       "<div><dt>Антифрод «не новорег»</dt><dd>" +
       (s.max_user_id > 0 ? "ID меньше " + esc(UI.formatNumber(s.max_user_id)) : "выключен") +
       "</dd></div>";
@@ -460,6 +467,136 @@
       renderStats();
     } catch (err) {
       handleLoadError(err, panel);
+    }
+  }
+
+  /* ── Настройки раздачи ──────────────────────────────────────────────────── */
+
+  function renderSettings() {
+    var panel = els.panels.settings;
+    var s = data.settings;
+    if (!s) return;
+    var asset = s.price_gram_asset === "TON" ? "GRAM (TON)" : s.price_gram_asset || "GRAM";
+    var cryptoOk = !!s.cryptobot_available;
+    var html = "";
+
+    html +=
+      '<form class="admin-card form" id="settingsForm" novalidate>' +
+      '<div class="admin-section__head"><h3>Условия раздачи</h3></div>' +
+      '<div class="field"><label for="setRequired">Сколько друзей нужно пригласить</label>' +
+      '<input id="setRequired" name="required_referrals" type="number" inputmode="numeric" min="1" max="1000" step="1" value="' +
+      esc(String(s.required_referrals)) +
+      '" required>' +
+      '<div class="field__foot"><span class="hint">Друг засчитается только после подписки на все каналы и нажатия «Проверить».</span></div></div>' +
+      '<label class="switch-row" for="setPayments">' +
+      '<input id="setPayments" name="payments_enabled" type="checkbox" class="switch-input"' +
+      (s.payments_enabled ? " checked" : "") +
+      ">" +
+      '<span class="switch" aria-hidden="true"><span class="switch__thumb"></span></span>' +
+      '<span class="switch-row__text"><strong>Оплата участия</strong><span>Если включено, реферальная ссылка и участие доступны только после оплаты счёта в Telegram Stars или через CryptoBot.</span></span>' +
+      "</label>" +
+      '<div class="field"><label for="setStars">Цена в Telegram Stars</label>' +
+      '<input id="setStars" name="price_stars" type="number" inputmode="numeric" min="1" max="1000000" step="1" value="' +
+      esc(String(s.price_stars)) +
+      '" required>' +
+      '<div class="field__foot"><span class="hint">Целое число звёзд (валюта XTR).</span></div></div>' +
+      '<div class="field"><label for="setGram">Цена в ' +
+      esc(asset) +
+      "</label>" +
+      '<input id="setGram" name="price_gram" type="text" inputmode="decimal" autocomplete="off" placeholder="Например, 1 или 1.5" maxlength="20" value="' +
+      esc(String(s.price_gram)) +
+      '" required>' +
+      '<div class="field__foot"><span class="hint">Сумма в GRAM (в Crypto Pay API актив TON), до 9 знаков после запятой.</span></div></div>' +
+      '<div class="settings-note ' +
+      (cryptoOk ? "settings-note--ok" : "settings-note--warn") +
+      '">' +
+      icon(cryptoOk ? "checkCircle" : "warning") +
+      "<span>" +
+      (cryptoOk
+        ? "CryptoBot подключён — оплата в GRAM доступна участникам."
+        : "CryptoBot не подключён: добавьте CRYPTOBOT_TOKEN в переменные окружения сервера, иначе оплата в GRAM работать не будет.") +
+      "</span></div>" +
+      '<div id="settingsAlert" class="alert alert--error" role="alert" hidden></div>' +
+      '<div class="form__foot"><p class="hint">Изменения применяются сразу для всех участников. Если включить оплату, реферальные ссылки скроются у тех, кто ещё не оплатил.</p>' +
+      '<button type="submit" class="btn btn--primary" id="settingsSubmit">' +
+      icon("check") +
+      '<span class="btn__label">Сохранить настройки</span></button></div>' +
+      "</form>";
+
+    panel.innerHTML = html;
+  }
+
+  async function loadSettings() {
+    var panel = els.panels.settings;
+    panel.innerHTML = loadingHtml();
+    try {
+      var res = await API.admin.getSettings();
+      data.settings = res.settings || {};
+      renderSettings();
+    } catch (err) {
+      handleLoadError(err, panel);
+    }
+  }
+
+  function showSettingsError(form, message) {
+    var box = form.querySelector("#settingsAlert");
+    if (!box) {
+      UI.toast(message, "error");
+      return;
+    }
+    box.textContent = message;
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  async function onSettingsSubmit(form) {
+    var alertBox = form.querySelector("#settingsAlert");
+    if (alertBox) alertBox.hidden = true;
+
+    var reqInput = form.querySelector("#setRequired");
+    var starsInput = form.querySelector("#setStars");
+    var gramInput = form.querySelector("#setGram");
+    var payInput = form.querySelector("#setPayments");
+    var submit = form.querySelector("#settingsSubmit");
+
+    var reqRaw = reqInput.value.trim();
+    var starsRaw = starsInput.value.trim();
+    var gramRaw = gramInput.value.trim().replace(",", ".").replace(/\s+/g, "");
+    var payments = !!(payInput && payInput.checked);
+
+    if (!/^\d+$/.test(reqRaw) || Number(reqRaw) < 1 || Number(reqRaw) > 1000) {
+      showSettingsError(form, "Количество друзей должно быть целым числом от 1 до 1000");
+      reqInput.focus();
+      return;
+    }
+    if (!/^\d+$/.test(starsRaw) || Number(starsRaw) < 1 || Number(starsRaw) > 1000000) {
+      showSettingsError(form, "Цена в Stars должна быть целым числом от 1 до 1 000 000");
+      starsInput.focus();
+      return;
+    }
+    if (!/^\d+(\.\d{1,9})?$/.test(gramRaw) || Number(gramRaw) <= 0) {
+      showSettingsError(form, "Цена в GRAM должна быть числом больше нуля (до 9 знаков после запятой)");
+      gramInput.focus();
+      return;
+    }
+
+    UI.setLoading(submit, true, "Сохраняем…");
+    try {
+      var res = await API.admin.updateSettings({
+        required_referrals: Number(reqRaw),
+        payments_enabled: payments,
+        price_stars: Number(starsRaw),
+        price_gram: gramRaw,
+      });
+      data.settings = res.settings || {};
+      renderSettings();
+      UI.toast(res.message || "Настройки сохранены", "success");
+      UI.haptic("success");
+      notifyChange("settings-changed");
+    } catch (err) {
+      UI.setLoading(submit, false);
+      showSettingsError(form, err.message || "Не удалось сохранить настройки");
+      UI.haptic("error");
     }
   }
 
@@ -784,6 +921,7 @@
     if (tab === "bears") return loadBears();
     if (tab === "chats") return loadChats();
     if (tab === "stats") return loadStats();
+    if (tab === "settings") return loadSettings();
     if (tab === "admins") return loadAdmins();
     if (tab === "broadcast") return loadBroadcast();
     return Promise.resolve();
@@ -820,6 +958,7 @@
     if (activeTab === "bears") await loadBears();
     else if (activeTab === "chats") await loadChats();
     else if (activeTab === "stats") await loadStats();
+    else if (activeTab === "settings") await loadSettings();
     else if (activeTab === "admins") await loadAdmins();
     else if (activeTab === "broadcast") await loadBroadcast();
     if (activeTab !== "bears") refreshBadge();
@@ -855,6 +994,12 @@
       onAddChatSubmit(chatForm);
       return;
     }
+    var settingsForm = event.target.closest("#settingsForm");
+    if (settingsForm) {
+      event.preventDefault();
+      onSettingsSubmit(settingsForm);
+      return;
+    }
     var adminForm = event.target.closest("#addAdminForm");
     if (adminForm) {
       event.preventDefault();
@@ -884,6 +1029,7 @@
         bears: document.getElementById("panelBears"),
         chats: document.getElementById("panelChats"),
         stats: document.getElementById("panelStats"),
+        settings: document.getElementById("panelSettings"),
         admins: document.getElementById("panelAdmins"),
         broadcast: document.getElementById("panelBroadcast"),
       },

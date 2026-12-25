@@ -235,6 +235,43 @@ class TelegramClient:
     async def get_chat_member(self, chat_id: int | str, user_id: int) -> dict[str, Any]:
         return await self.call("getChatMember", {"chat_id": chat_id, "user_id": user_id})
 
+    async def create_invoice_link(
+        self,
+        *,
+        title: str,
+        description: str,
+        payload: str,
+        currency: str,
+        prices: list[dict[str, Any]],
+        provider_token: str = "",
+    ) -> str:
+        result = await self.call(
+            "createInvoiceLink",
+            {
+                "title": title[:32],
+                "description": description[:255],
+                "payload": payload[:128],
+                "provider_token": provider_token,
+                "currency": currency,
+                "prices": prices,
+            },
+        )
+        return str(result or "")
+
+    async def answer_pre_checkout_query(
+        self, pre_checkout_query_id: str, *, ok: bool, error_message: str | None = None
+    ) -> bool:
+        return bool(
+            await self.call(
+                "answerPreCheckoutQuery",
+                {
+                    "pre_checkout_query_id": pre_checkout_query_id,
+                    "ok": ok,
+                    "error_message": None if ok else (error_message or "Оплата недоступна")[:200],
+                },
+            )
+        )
+
 
 class InMemoryTelegramClient:
     """Поддельный клиент для DEV_MODE, unit-тестов и локального превью.
@@ -255,6 +292,8 @@ class InMemoryTelegramClient:
         self.default_subscribed = True
         self.blocked_users: set[int] = set()
         self.commands: list[dict[str, str]] = []
+        self.invoices: list[dict[str, Any]] = []
+        self.pre_checkout_answers: list[dict[str, Any]] = []
 
     # ── служебные методы для тестов ───────────────────────────────────────
 
@@ -343,6 +382,37 @@ class InMemoryTelegramClient:
         if self.default_subscribed:
             return {"status": "member", "user": {"id": user_id}}
         raise TelegramBadRequest("getChatMember", "Bad Request: user not found", code=400)
+
+    async def create_invoice_link(
+        self,
+        *,
+        title: str,
+        description: str,
+        payload: str,
+        currency: str,
+        prices: list[dict[str, Any]],
+        provider_token: str = "",
+    ) -> str:
+        number = len(self.invoices) + 1
+        invoice = {
+            "title": title,
+            "description": description,
+            "payload": payload,
+            "currency": currency,
+            "prices": prices,
+            "provider_token": provider_token,
+            "url": f"https://t.me/{self.username}?invoice={number}",
+        }
+        self.invoices.append(invoice)
+        return invoice["url"]
+
+    async def answer_pre_checkout_query(
+        self, pre_checkout_query_id: str, *, ok: bool, error_message: str | None = None
+    ) -> bool:
+        self.pre_checkout_answers.append(
+            {"id": pre_checkout_query_id, "ok": ok, "error_message": error_message}
+        )
+        return True
 
     # Заглушка для getUpdates (в DEV_MODE поллинг не запускается).
     async def get_updates(self, **_: Any) -> list[dict[str, Any]]:

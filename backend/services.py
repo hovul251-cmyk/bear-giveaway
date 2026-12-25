@@ -6,7 +6,9 @@ import asyncio
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 from urllib.parse import quote
 
@@ -16,7 +18,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .auth import parse_referrer_id
 from .config import Settings
-from .models import Admin, JoinRequest, PendingReferral, Referral, RequiredChat, User, now_ts
+from .cryptobot import CryptoBotClient, CryptoBotError, InMemoryCryptoBotClient
+from .models import (
+    Admin,
+    AppSetting,
+    JoinRequest,
+    Payment,
+    PendingReferral,
+    Referral,
+    RequiredChat,
+    User,
+    now_ts,
+)
 from .telegram import (
     InMemoryTelegramClient,
     TelegramBadRequest,
@@ -31,11 +44,27 @@ from .telegram import (
 log = logging.getLogger(__name__)
 
 TelegramLike = TelegramClient | InMemoryTelegramClient
+CryptoBotLike = CryptoBotClient | InMemoryCryptoBotClient
 
 USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 CHAT_TYPES = {"channel", "supergroup", "group"}
 # Сколько храним заявку на вступление, если Telegram не прислал событие об одобрении/отказе.
 JOIN_REQUEST_TTL_SECONDS = 3 * 24 * 60 * 60
+STARS_CURRENCY = "XTR"
+MAX_REQUIRED_REFERRALS = 1000
+MAX_PRICE_STARS = 1_000_000
+MAX_PRICE_GRAM = Decimal("1000000")
+MAX_GRAM_DECIMALS = 9
+
+
+@dataclass(frozen=True)
+class GiveawayConfig:
+    """Текущие настройки раздачи (из БД, с запасными значениями из env)."""
+
+    required_referrals: int
+    payments_enabled: bool
+    price_stars: int
+    price_gram: str
 
 
 class ServiceError(Exception):
@@ -54,10 +83,12 @@ class GiveawayService:
         settings: Settings,
         sessionmaker: async_sessionmaker[AsyncSession],
         tg: TelegramLike,
+        crypto: CryptoBotLike | None = None,
     ) -> None:
         self.settings = settings
         self.sessions = sessionmaker
         self.tg = tg
+        self.crypto = crypto
         self.bot_username: str = (settings.bot_username or getattr(tg, "username", "") or "").strip().lstrip("@")
         self._check_alert_at: dict[int, float] = {}
         # Администраторы, добавленные через панель (кэш таблицы admins).
@@ -77,6 +108,210 @@ class GiveawayService:
         async with self.sessions() as session:
             ids = list(await session.scalars(select(Admin.telegram_id)))
         self._extra_admins = {int(i) for i in ids}
+
+    # ── настройки раздачи (БД) ──────────────────────────────────────────────
+
+    def _cryptobot_available(self) -> bool:
+        if isinstance(self.crypto, InMemoryCryptoBotClient):
+            return True
+        return bool(self.settings.cryptobot_token) and self.crypto is not None
+
+    @staticmethod
+    def normalize_price_gram(raw: Any) -> str:
+        """Проверяет и нормализует сумму в GRAM (TON): '1,50' -> '1.5'."""
+        if raw is None or isinstance(raw, bool):
+            raise ServiceError("Укажите цену в GRAM числом больше нуля", code="bad_price_gram")
+        text = str(raw).strip().replace(",", ".").replace(" ", "")
+        if not text:
+            raise ServiceError("Укажите цену в GRAM числом больше нуля", code="bad_price_gram")
+        try:
+            value = Decimal(text)
+        except (InvalidOperation, ValueError) as exc:
+            raise ServiceError("Цена в GRAM должна быть числом, например 1 или 1.5", code="bad_price_gram") from exc
+        if not value.is_finite() or value <= 0:
+            raise ServiceError("Цена в GRAM должна быть больше нуля", code="bad_price_gram")
+        if value > MAX_PRICE_GRAM:
+            raise ServiceError("Слишком большая цена в GRAM", code="bad_price_gram")
+        exponent = value.as_tuple().exponent
+        if isinstance(exponent, int) and exponent < 0 and -exponent > MAX_GRAM_DECIMALS:
+            raise ServiceError(f"В GRAM не больше {MAX_GRAM_DECIMALS} знаков после запятой", code="bad_price_gram")
+        normalized = format(value.normalize(), "f")
+        if "." in normalized:
+            whole, frac = normalized.split(".", 1)
+            frac = frac.rstrip("0")
+            normalized = whole + ("." + frac if frac else "")
+        if not normalized or normalized in {"0", "-0"}:
+            raise ServiceError("Цена в GRAM должна быть больше нуля", code="bad_price_gram")
+        return normalized
+
+    @staticmethod
+    def _parse_bool_setting(raw: str | None, default: bool) -> bool:
+        if raw is None:
+            return default
+        value = str(raw).strip().lower()
+        if value in {"1", "true", "yes", "on", "да"}:
+            return True
+        if value in {"0", "false", "no", "off", "нет"}:
+            return False
+        return default
+
+    def _default_config(self) -> GiveawayConfig:
+        try:
+            price_gram = self.normalize_price_gram(self.settings.price_gram)
+        except ServiceError:
+            price_gram = "1"
+        required = min(MAX_REQUIRED_REFERRALS, max(1, int(self.settings.required_referrals or 1)))
+        price_stars = min(MAX_PRICE_STARS, max(1, int(self.settings.price_stars or 1)))
+        return GiveawayConfig(
+            required_referrals=required,
+            payments_enabled=bool(self.settings.payments_enabled),
+            price_stars=price_stars,
+            price_gram=price_gram,
+        )
+
+    async def _read_config(self, session: AsyncSession) -> GiveawayConfig:
+        rows = (await session.execute(select(AppSetting.key, AppSetting.value))).all()
+        stored = {str(key): str(value) for key, value in rows}
+        default = self._default_config()
+
+        required = default.required_referrals
+        try:
+            parsed_required = int(stored.get("required_referrals", ""))
+            if 1 <= parsed_required <= MAX_REQUIRED_REFERRALS:
+                required = parsed_required
+        except (TypeError, ValueError):
+            pass
+
+        payments_enabled = self._parse_bool_setting(stored.get("payments_enabled"), default.payments_enabled)
+
+        price_stars = default.price_stars
+        try:
+            parsed_stars = int(stored.get("price_stars", ""))
+            if 1 <= parsed_stars <= MAX_PRICE_STARS:
+                price_stars = parsed_stars
+        except (TypeError, ValueError):
+            pass
+
+        price_gram = default.price_gram
+        if "price_gram" in stored:
+            try:
+                price_gram = self.normalize_price_gram(stored["price_gram"])
+            except ServiceError:
+                pass
+
+        return GiveawayConfig(
+            required_referrals=required,
+            payments_enabled=payments_enabled,
+            price_stars=price_stars,
+            price_gram=price_gram,
+        )
+
+    def _settings_payload(self, cfg: GiveawayConfig) -> dict[str, Any]:
+        asset = (self.settings.cryptobot_asset or "TON").strip().upper() or "TON"
+        return {
+            "required_referrals": cfg.required_referrals,
+            "payments_enabled": cfg.payments_enabled,
+            "price_stars": cfg.price_stars,
+            "price_gram": cfg.price_gram,
+            "cryptobot_available": self._cryptobot_available(),
+            "price_gram_asset": asset,
+        }
+
+    async def admin_get_settings(self) -> dict[str, Any]:
+        async with self.sessions() as session:
+            cfg = await self._read_config(session)
+        return self._settings_payload(cfg)
+
+    async def admin_update_settings(
+        self,
+        *,
+        required_referrals: Any = None,
+        payments_enabled: Any = None,
+        price_stars: Any = None,
+        price_gram: Any = None,
+    ) -> dict[str, Any]:
+        async with self.sessions() as session:
+            current = await self._read_config(session)
+
+        if required_referrals is not None:
+            if isinstance(required_referrals, bool):
+                raise ServiceError("Количество друзей должно быть целым числом", code="bad_required_referrals")
+            try:
+                new_required = int(required_referrals)
+            except (TypeError, ValueError) as exc:
+                raise ServiceError("Количество друзей должно быть целым числом", code="bad_required_referrals") from exc
+            if str(required_referrals).strip() not in {str(new_required), f"+{new_required}"} and not isinstance(required_referrals, int):
+                raise ServiceError("Количество друзей должно быть целым числом", code="bad_required_referrals")
+            if not (1 <= new_required <= MAX_REQUIRED_REFERRALS):
+                raise ServiceError(
+                    f"Количество друзей должно быть от 1 до {MAX_REQUIRED_REFERRALS}",
+                    code="bad_required_referrals",
+                )
+        else:
+            new_required = current.required_referrals
+
+        if payments_enabled is not None:
+            if isinstance(payments_enabled, bool):
+                new_payments = payments_enabled
+            elif payments_enabled in (0, 1):
+                new_payments = bool(payments_enabled)
+            elif isinstance(payments_enabled, str) and payments_enabled.strip().lower() in {"true", "false", "1", "0"}:
+                new_payments = payments_enabled.strip().lower() in {"true", "1"}
+            else:
+                raise ServiceError("Некорректное значение переключателя оплаты", code="bad_payments_enabled")
+        else:
+            new_payments = current.payments_enabled
+
+        if price_stars is not None:
+            if isinstance(price_stars, bool):
+                raise ServiceError("Цена в Stars должна быть целым числом", code="bad_price_stars")
+            try:
+                new_stars = int(price_stars)
+            except (TypeError, ValueError) as exc:
+                raise ServiceError("Цена в Stars должна быть целым числом", code="bad_price_stars") from exc
+            if not isinstance(price_stars, int) and str(price_stars).strip() not in {str(new_stars), f"+{new_stars}"}:
+                raise ServiceError("Цена в Stars должна быть целым числом", code="bad_price_stars")
+            if not (1 <= new_stars <= MAX_PRICE_STARS):
+                raise ServiceError(f"Цена в Stars должна быть от 1 до {MAX_PRICE_STARS}", code="bad_price_stars")
+        else:
+            new_stars = current.price_stars
+
+        if price_gram is not None:
+            new_gram = self.normalize_price_gram(price_gram)
+        else:
+            new_gram = current.price_gram
+
+        now = now_ts()
+        values = {
+            "required_referrals": str(new_required),
+            "payments_enabled": "1" if new_payments else "0",
+            "price_stars": str(new_stars),
+            "price_gram": new_gram,
+        }
+        newly_ready = 0
+        async with self.sessions() as session:
+            async with session.begin():
+                for key, value in values.items():
+                    row = await session.get(AppSetting, key)
+                    if row is None:
+                        session.add(AppSetting(key=key, value=value, updated_at=now))
+                    else:
+                        row.value = value
+                        row.updated_at = now
+                users = list(await session.scalars(select(User).where(User.issued_bear == 0)))
+                for user in users:
+                    if await self._refresh_ready(session, user.telegram_id):
+                        newly_ready += 1
+
+        payload = await self.admin_get_settings()
+        payload["message"] = "Настройки сохранены"
+        if newly_ready:
+            await self._send_admin_alert(
+                "⚙️ Настройки раздачи изменены.\n"
+                f"В список «Пора выдать мишку» добавились участники: {newly_ready}. "
+                "Открой приложение → «Админ» → «Мишки»."
+            )
+        return payload
 
     def is_account_ok(self, telegram_id: int) -> bool:
         """Антифрод «не новорег».
@@ -161,23 +396,38 @@ class GiveawayService:
                 counts[status] = int(count)
         return counts
 
+    async def _has_paid(self, session: AsyncSession, user_id: int) -> bool:
+        payment_id = await session.scalar(
+            select(Payment.id).where(Payment.user_id == int(user_id), Payment.status == "paid").limit(1)
+        )
+        return payment_id is not None
+
     async def _build_state(self, session: AsyncSession, user_id: int) -> dict[str, Any]:
         user = await session.get(User, user_id)
         if user is None:
             raise ServiceError("Пользователь не найден", code="not_found", status=404)
         chats = list(await session.scalars(select(RequiredChat).order_by(RequiredChat.id)))
         counts = await self._referral_counts(session, user_id)
+        cfg = await self._read_config(session)
+        paid = await self._has_paid(session, user_id)
+        payment_required = bool(cfg.payments_enabled and not paid and not user.issued_bear)
         account_ok = self.is_account_ok(user_id)
-        required = self.settings.required_referrals
+        required = cfg.required_referrals
         qualified = counts["qualified"]
-        eligible = bool(account_ok and user.subscriptions_ok and not user.bot_blocked and qualified >= required)
+        eligible = bool(
+            account_ok
+            and user.subscriptions_ok
+            and not user.bot_blocked
+            and qualified >= required
+            and not payment_required
+        )
         if user.issued_bear:
             status = "issued"
         elif eligible:
             status = "ready"
         else:
             status = "in_progress"
-        referral_link = self.app_link(f"ref_{user_id}")
+        referral_link = None if payment_required else self.app_link(f"ref_{user_id}")
         pending_rows = await session.scalars(
             select(JoinRequest.chat_id).where(
                 JoinRequest.user_id == user_id,
@@ -215,6 +465,12 @@ class GiveawayService:
             "status": status,
             "referral_link": referral_link,
             "share_text": share_text,
+            "payments_enabled": bool(cfg.payments_enabled),
+            "paid": bool(paid),
+            "payment_required": payment_required,
+            "price_stars": cfg.price_stars,
+            "price_gram": cfg.price_gram,
+            "cryptobot_available": self._cryptobot_available(),
             "bot_username": (self.settings.bot_username or self.bot_username or "").strip().lstrip("@"),
             "app_short_name": self.settings.app_short_name,
         }
@@ -224,12 +480,15 @@ class GiveawayService:
         user = await session.get(User, user_id)
         if user is None:
             return False
+        cfg = await self._read_config(session)
         qualified = await self._qualified_count(session, user_id)
+        payment_required = bool(cfg.payments_enabled and not await self._has_paid(session, user_id))
         eligible = bool(
             self.is_account_ok(user_id)
             and user.subscriptions_ok
             and not user.bot_blocked
-            and qualified >= self.settings.required_referrals
+            and qualified >= cfg.required_referrals
+            and not payment_required
         )
         should_be_ready = eligible and not user.issued_bear
         if should_be_ready and not user.ready_notified:
@@ -547,7 +806,8 @@ class GiveawayService:
                 return
             qualified = await self._qualified_count(session, user_id)
             display = self._display_with_username(user)
-        required = self.settings.required_referrals
+            cfg = await self._read_config(session)
+        required = cfg.required_referrals
         admin_text = (
             "🎉 Пора выдать мишку!\n\n"
             f"{display} выполнил все условия: приглашено {qualified} из {required} друзей.\n\n"
@@ -569,9 +829,10 @@ class GiveawayService:
                 return
             qualified = await self._qualified_count(session, referrer_id)
             blocked = bool(referrer.bot_blocked)
+            cfg = await self._read_config(session)
         if blocked:
             return
-        required = self.settings.required_referrals
+        required = cfg.required_referrals
         text = (
             f"🎉 +1 друг! {referred_name} подписался на все каналы и засчитан.\n"
             f"Засчитано друзей: {qualified} из {required}."
@@ -585,9 +846,10 @@ class GiveawayService:
                 return
             qualified = await self._qualified_count(session, referrer_id)
             blocked = bool(referrer.bot_blocked)
+            cfg = await self._read_config(session)
         if blocked:
             return
-        required = self.settings.required_referrals
+        required = cfg.required_referrals
         text = (
             f"😔 {referred_name} больше не участвует в раздаче: {reason_text}.\n"
             f"Этот друг снят. Засчитано друзей: {qualified} из {required}."
@@ -867,6 +1129,407 @@ class GiveawayService:
                 for user in users:
                     await self._refresh_ready(session, user.telegram_id)
 
+    # ── оплата участия: Telegram Stars и CryptoBot ──────────────────────────
+
+    @staticmethod
+    def _stars_payload(payment_id: int, user_id: int) -> str:
+        return f"stars:{int(payment_id)}:{int(user_id)}"
+
+    @staticmethod
+    def _crypto_payload(payment_id: int, user_id: int) -> str:
+        return f"crypto:{int(payment_id)}:{int(user_id)}"
+
+    @staticmethod
+    def _parse_payment_payload(payload: Any, prefix: str) -> tuple[int, int] | None:
+        parts = str(payload or "").split(":")
+        if len(parts) != 3 or parts[0] != prefix:
+            return None
+        if not parts[1].isdigit() or not parts[2].isdigit():
+            return None
+        payment_id = int(parts[1])
+        user_id = int(parts[2])
+        if payment_id <= 0 or user_id <= 0:
+            return None
+        return payment_id, user_id
+
+    @staticmethod
+    def _safe_int(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+
+    async def _mark_payment_status(self, payment_id: int, status: str) -> None:
+        async with self.sessions() as session:
+            async with session.begin():
+                payment = await session.get(Payment, int(payment_id))
+                if payment is not None and payment.status == "pending":
+                    payment.status = status
+
+    async def _set_payment_external_id(self, payment_id: int, external_id: str) -> None:
+        async with self.sessions() as session:
+            async with session.begin():
+                payment = await session.get(Payment, int(payment_id))
+                if payment is not None:
+                    payment.external_id = external_id[:128]
+
+    async def _complete_payment(
+        self,
+        payment_id: int,
+        *,
+        user_id: int,
+        provider: str,
+        external_id: str | None = None,
+    ) -> bool:
+        """Отмечает счёт оплаченным. Возвращает True, если оплата засчитана впервые."""
+        user_id = int(user_id)
+        became_ready = False
+        newly_paid = False
+        async with self.sessions() as session:
+            async with session.begin():
+                payment = await session.get(Payment, int(payment_id))
+                if payment is None or int(payment.user_id) != user_id or payment.provider != provider:
+                    return False
+                if payment.status == "paid":
+                    return False
+                payment.status = "paid"
+                payment.paid_at = now_ts()
+                if external_id:
+                    payment.external_id = str(external_id)[:128]
+                await session.flush()
+                newly_paid = True
+                became_ready = await self._refresh_ready(session, user_id)
+
+        if newly_paid:
+            log.info("Оплата получена: user=%s payment=%s provider=%s", user_id, payment_id, provider)
+            await self._send_safe(
+                user_id,
+                "✅ Оплата получена! Спасибо за участие.\n"
+                "Твоя реферальная ссылка уже доступна в приложении — приглашай друзей и забирай мишку. 🧸",
+                reply_markup=self._app_button("🧸 Открыть раздачу"),
+            )
+            if became_ready:
+                await self._notify_ready(user_id)
+        return newly_paid
+
+    async def create_stars_invoice(self, user_id: int) -> dict[str, Any]:
+        user_id = int(user_id)
+        async with self.sessions() as session:
+            cfg = await self._read_config(session)
+            if not cfg.payments_enabled:
+                raise ServiceError("Оплата участия сейчас выключена", code="payments_disabled", status=409)
+            user = await session.get(User, user_id)
+            if user is None:
+                raise ServiceError("Пользователь не найден", code="not_found", status=404)
+            if await self._has_paid(session, user_id):
+                return {"already_paid": True, "message": "Оплата уже получена"}
+
+        now = now_ts()
+        async with self.sessions() as session:
+            async with session.begin():
+                payment = Payment(
+                    user_id=user_id,
+                    provider="stars",
+                    amount=str(cfg.price_stars),
+                    currency=STARS_CURRENCY,
+                    status="pending",
+                    payload="",
+                    created_at=now,
+                )
+                session.add(payment)
+                await session.flush()
+                payload = self._stars_payload(payment.id, user_id)
+                payment.payload = payload
+                payment_id = int(payment.id)
+
+        try:
+            invoice_url = await self.tg.create_invoice_link(
+                title="Участие в раздаче «Мишка»",
+                description=f"Доступ к реферальной ссылке и участие в розыгрыше мишки. Цена: {cfg.price_stars} ⭐",
+                payload=payload,
+                currency=STARS_CURRENCY,
+                prices=[{"label": "Участие в раздаче", "amount": int(cfg.price_stars)}],
+                provider_token="",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("createInvoiceLink: %s", exc)
+            await self._mark_payment_status(payment_id, "canceled")
+            raise ServiceError(
+                "Не удалось создать счёт в Telegram Stars. Попробуйте ещё раз чуть позже.",
+                code="stars_error",
+                status=502,
+            ) from exc
+
+        if not invoice_url:
+            await self._mark_payment_status(payment_id, "canceled")
+            raise ServiceError(
+                "Не удалось создать счёт в Telegram Stars. Попробуйте ещё раз чуть позже.",
+                code="stars_error",
+                status=502,
+            )
+        return {"payment_id": payment_id, "invoice_url": invoice_url, "price_stars": cfg.price_stars}
+
+    async def create_cryptobot_invoice(self, user_id: int) -> dict[str, Any]:
+        user_id = int(user_id)
+        if not self._cryptobot_available() or self.crypto is None:
+            raise ServiceError(
+                "Оплата через CryptoBot не настроена: нужно указать CRYPTOBOT_TOKEN на сервере.",
+                code="cryptobot_not_configured",
+                status=400,
+            )
+        async with self.sessions() as session:
+            cfg = await self._read_config(session)
+            if not cfg.payments_enabled:
+                raise ServiceError("Оплата участия сейчас выключена", code="payments_disabled", status=409)
+            user = await session.get(User, user_id)
+            if user is None:
+                raise ServiceError("Пользователь не найден", code="not_found", status=404)
+            if await self._has_paid(session, user_id):
+                return {"already_paid": True, "message": "Оплата уже получена"}
+
+        asset = (self.settings.cryptobot_asset or "TON").strip().upper() or "TON"
+        now = now_ts()
+        async with self.sessions() as session:
+            async with session.begin():
+                payment = Payment(
+                    user_id=user_id,
+                    provider="cryptobot",
+                    amount=cfg.price_gram,
+                    currency=asset,
+                    status="pending",
+                    payload="",
+                    created_at=now,
+                )
+                session.add(payment)
+                await session.flush()
+                payload = self._crypto_payload(payment.id, user_id)
+                payment.payload = payload
+                payment_id = int(payment.id)
+
+        try:
+            invoice = await self.crypto.create_invoice(
+                asset=asset,
+                amount=cfg.price_gram,
+                description="Участие в раздаче «Мишка» — доступ к реферальной ссылке.",
+                payload=payload,
+            )
+        except CryptoBotError as exc:
+            log.warning("CryptoBot createInvoice: %s", exc.message)
+            await self._mark_payment_status(payment_id, "canceled")
+            raise ServiceError(
+                "Не удалось создать счёт в CryptoBot. Попробуйте ещё раз чуть позже.",
+                code="cryptobot_error",
+                status=502,
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            log.exception("CryptoBot createInvoice: неожиданная ошибка")
+            await self._mark_payment_status(payment_id, "canceled")
+            raise ServiceError(
+                "Не удалось создать счёт в CryptoBot. Попробуйте ещё раз чуть позже.",
+                code="cryptobot_error",
+                status=502,
+            ) from exc
+
+        invoice_id = str(invoice.get("invoice_id") or "").strip()
+        pay_url = str(
+            invoice.get("bot_invoice_url")
+            or invoice.get("mini_app_invoice_url")
+            or invoice.get("pay_url")
+            or ""
+        ).strip()
+        if not invoice_id or not pay_url:
+            log.warning("CryptoBot createInvoice: неполный ответ %r", invoice)
+            await self._mark_payment_status(payment_id, "canceled")
+            raise ServiceError(
+                "Не удалось создать счёт в CryptoBot. Попробуйте ещё раз чуть позже.",
+                code="cryptobot_error",
+                status=502,
+            )
+        await self._set_payment_external_id(payment_id, invoice_id)
+        return {
+            "payment_id": payment_id,
+            "invoice_id": invoice_id,
+            "pay_url": pay_url,
+            "price_gram": cfg.price_gram,
+            "asset": asset,
+        }
+
+    async def check_cryptobot_payments(self, user_id: int) -> dict[str, Any]:
+        user_id = int(user_id)
+        if not self._cryptobot_available() or self.crypto is None:
+            raise ServiceError(
+                "Оплата через CryptoBot не настроена: нужно указать CRYPTOBOT_TOKEN на сервере.",
+                code="cryptobot_not_configured",
+                status=400,
+            )
+        async with self.sessions() as session:
+            pending = list(
+                await session.scalars(
+                    select(Payment)
+                    .where(
+                        Payment.user_id == user_id,
+                        Payment.provider == "cryptobot",
+                        Payment.status == "pending",
+                    )
+                    .order_by(Payment.id.desc())
+                )
+            )
+            already_paid = await self._has_paid(session, user_id)
+
+        new_paid = False
+        expired_ids: list[int] = []
+        any_active = False
+        if pending:
+            ids = [int(p.external_id) for p in pending if p.external_id and str(p.external_id).isdigit()]
+            statuses: dict[str, str] = {}
+            if ids:
+                try:
+                    items = await self.crypto.get_invoices(invoice_ids=ids)
+                except CryptoBotError as exc:
+                    log.warning("CryptoBot getInvoices: %s", exc.message)
+                    raise ServiceError(
+                        "Не удалось проверить оплату в CryptoBot. Попробуйте ещё раз.",
+                        code="cryptobot_error",
+                        status=502,
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("CryptoBot getInvoices: неожиданная ошибка")
+                    raise ServiceError(
+                        "Не удалось проверить оплату в CryptoBot. Попробуйте ещё раз.",
+                        code="cryptobot_error",
+                        status=502,
+                    ) from exc
+                statuses = {
+                    str(item.get("invoice_id")): str(item.get("status") or "") for item in items if item
+                }
+            for payment in pending:
+                status = statuses.get(str(payment.external_id))
+                if status == "paid":
+                    if await self._complete_payment(
+                        payment.id,
+                        user_id=user_id,
+                        provider="cryptobot",
+                        external_id=str(payment.external_id),
+                    ):
+                        new_paid = True
+                elif status in {"expired", "canceled"}:
+                    expired_ids.append(int(payment.id))
+                elif ids:
+                    any_active = True
+
+        if expired_ids:
+            async with self.sessions() as session:
+                async with session.begin():
+                    await session.execute(
+                        update(Payment)
+                        .where(Payment.id.in_(expired_ids), Payment.status == "pending")
+                        .values(status="expired")
+                    )
+
+        async with self.sessions() as session:
+            state = await self._build_state(session, user_id)
+        paid = bool(state.get("paid"))
+        if paid:
+            payment_status = "paid"
+        elif any_active:
+            payment_status = "active"
+        elif expired_ids:
+            payment_status = "expired"
+        else:
+            payment_status = "none"
+        return {
+            "paid": paid or new_paid or bool(already_paid),
+            "status": payment_status,
+            "state": state,
+        }
+
+    async def dev_confirm_payment(self, user_id: int) -> dict[str, Any]:
+        """Только для DEV_MODE: имитирует успешную оплату последнего счёта."""
+        if not self.settings.dev_mode:
+            raise ServiceError("Доступно только в демо-режиме", code="not_found", status=404)
+        user_id = int(user_id)
+        async with self.sessions() as session:
+            payment = await session.scalar(
+                select(Payment)
+                .where(Payment.user_id == user_id, Payment.status == "pending")
+                .order_by(Payment.id.desc())
+                .limit(1)
+            )
+            already_paid = await self._has_paid(session, user_id)
+        if payment is not None:
+            await self._complete_payment(
+                payment.id,
+                user_id=user_id,
+                provider=payment.provider,
+                external_id=payment.external_id or "dev",
+            )
+        elif not already_paid:
+            raise ServiceError("Нет активного счёта для оплаты", code="no_payment", status=409)
+        async with self.sessions() as session:
+            state = await self._build_state(session, user_id)
+        return {"paid": True, "state": state}
+
+    async def handle_pre_checkout_query(self, pcq: dict[str, Any]) -> None:
+        pcq_id = str(pcq.get("id") or "")
+        if not pcq_id:
+            return
+        ok = False
+        error = "Счёт устарел. Создайте новый в приложении."
+        parsed = self._parse_payment_payload(pcq.get("invoice_payload"), "stars")
+        sender = pcq.get("from") or {}
+        sender_id = self._safe_int(sender.get("id"))
+        if parsed is not None:
+            payment_id, uid = parsed
+            async with self.sessions() as session:
+                payment = await session.get(Payment, payment_id)
+                if (
+                    payment is not None
+                    and payment.provider == "stars"
+                    and int(payment.user_id) == uid
+                    and sender_id == uid
+                    and payment.status in {"pending", "paid"}
+                    and str(pcq.get("currency") or "") == STARS_CURRENCY
+                    and self._safe_int(pcq.get("total_amount")) == self._safe_int(payment.amount)
+                ):
+                    ok = True
+        try:
+            await self.tg.answer_pre_checkout_query(pcq_id, ok=ok, error_message=None if ok else error)
+        except TelegramError as exc:
+            log.warning("answerPreCheckoutQuery: %s", exc)
+
+    async def handle_successful_payment(self, message: dict[str, Any]) -> None:
+        sp = message.get("successful_payment") or {}
+        sender = message.get("from") or {}
+        user_id = self._safe_int(sender.get("id"))
+        payload = sp.get("invoice_payload")
+        parsed = self._parse_payment_payload(payload, "stars")
+        if user_id <= 0 or parsed is None:
+            log.warning("successful_payment: непонятный payload %r", payload)
+            return
+        payment_id, payload_uid = parsed
+        if payload_uid != user_id:
+            log.warning("successful_payment: user mismatch %s != %s", user_id, payload_uid)
+            return
+        currency = str(sp.get("currency") or "")
+        if currency and currency != STARS_CURRENCY:
+            log.warning("successful_payment: неожиданная валюта %s", currency)
+        total_amount = self._safe_int(sp.get("total_amount"))
+        async with self.sessions() as session:
+            payment = await session.get(Payment, payment_id)
+            if payment is None or int(payment.user_id) != user_id or payment.provider != "stars":
+                log.warning("successful_payment: счёт %s не найден или чужой", payment_id)
+                return
+            if total_amount != self._safe_int(payment.amount):
+                log.warning(
+                    "successful_payment: сумма %s не совпадает со счётом %s (payment=%s)",
+                    total_amount,
+                    payment.amount,
+                    payment_id,
+                )
+                return
+        charge_id = str(sp.get("telegram_payment_charge_id") or "")
+        await self._complete_payment(payment_id, user_id=user_id, provider="stars", external_id=charge_id)
+
     # ── админка: выдача мишек ───────────────────────────────────────────────
 
     async def _collect_bears(self, session: AsyncSession) -> dict[str, Any]:
@@ -884,7 +1547,9 @@ class GiveawayService:
             qualified_subq, User.telegram_id == qualified_subq.c.uid
         )
         rows = (await session.execute(stmt)).all()
-        required = self.settings.required_referrals
+        cfg = await self._read_config(session)
+        required = cfg.required_referrals
+        paid_ids = {int(uid) for uid in await session.scalars(select(Payment.user_id).where(Payment.status == "paid"))}
         ready: list[dict[str, Any]] = []
         issued: list[dict[str, Any]] = []
         for user, count, last_q in rows:
@@ -906,6 +1571,7 @@ class GiveawayService:
                 and user.subscriptions_ok
                 and not user.bot_blocked
                 and self.is_account_ok(user.telegram_id)
+                and (not cfg.payments_enabled or int(user.telegram_id) in paid_ids)
             ):
                 ready.append(base)
         ready.sort(key=lambda item: item["qualified_at"] or 0, reverse=True)
@@ -927,16 +1593,21 @@ class GiveawayService:
                     bears = await self._collect_bears(session)
                     return {**bears, "message": "Мишка уже отмечен как выданный"}
                 qualified = await self._qualified_count(session, target_id)
+                cfg = await self._read_config(session)
+                paid = await self._has_paid(session, target_id)
+                payment_required = bool(cfg.payments_enabled and not paid)
                 eligible = bool(
                     self.is_account_ok(target_id)
                     and user.subscriptions_ok
                     and not user.bot_blocked
-                    and qualified >= self.settings.required_referrals
+                    and qualified >= cfg.required_referrals
+                    and not payment_required
                 )
                 if not eligible:
+                    extra = " Также требуется оплата участия." if payment_required else ""
                     raise ServiceError(
                         "Пользователь пока не выполнил все условия: нужны подтверждённая подписка, "
-                        f"{self.settings.required_referrals} засчитанных друзей и отсутствие блокировки бота.",
+                        f"{cfg.required_referrals} засчитанных друзей и отсутствие блокировки бота.{extra}",
                         code="not_eligible",
                         status=409,
                     )
@@ -1186,6 +1857,13 @@ class GiveawayService:
                 if status in ref_counts:
                     ref_counts[status] = int(count)
             chats_count = int(await session.scalar(select(func.count()).select_from(RequiredChat)) or 0)
+            cfg = await self._read_config(session)
+            paid_users = int(
+                await session.scalar(
+                    select(func.count(func.distinct(Payment.user_id))).where(Payment.status == "paid")
+                )
+                or 0
+            )
 
             bears = await self._collect_bears(session)
 
@@ -1223,7 +1901,11 @@ class GiveawayService:
             "ready_for_bear": len(bears["ready"]),
             "issued_bears": len(bears["issued"]),
             "required_chats": chats_count,
-            "required_referrals": self.settings.required_referrals,
+            "required_referrals": cfg.required_referrals,
+            "payments_enabled": cfg.payments_enabled,
+            "price_stars": cfg.price_stars,
+            "price_gram": cfg.price_gram,
+            "paid_users": paid_users,
             "max_user_id": self.settings.max_user_id,
             "top_referrers": top_referrers,
         }
@@ -1377,14 +2059,25 @@ class GiveawayService:
         if link:
             reply_markup = {"inline_keyboard": [[{"text": "🧸 Открыть раздачу", "url": link}]]}
 
+        async with self.sessions() as session:
+            cfg = await self._read_config(session)
+
         if text.startswith("/help"):
+            steps = [
+                "1. Открой приложение кнопкой ниже.",
+                "2. Подпишись на все каналы и чаты и нажми «Проверить».",
+            ]
+            if cfg.payments_enabled:
+                steps.append(
+                    "3. Оплати участие в приложении (Telegram Stars или CryptoBot), чтобы получить реферальную ссылку."
+                )
+            invite_step = len(steps) + 1
+            steps.append(f"{invite_step}. Пригласи {cfg.required_referrals} друзей по своей ссылке.")
+            steps.append(f"{invite_step + 1}. Когда все друзья будут засчитаны, администратор выдаст тебе мишку.")
             body = (
                 "Как участвовать в раздаче:\n\n"
-                "1. Открой приложение кнопкой ниже.\n"
-                "2. Подпишись на все каналы и чаты и нажми «Проверить».\n"
-                f"3. Пригласи {self.settings.required_referrals} друзей по своей ссылке.\n"
-                "4. Когда все друзья будут засчитаны, администратор выдаст тебе мишку.\n\n"
-                "Важно: друг должен подписаться на все каналы и не выходить из них. "
+                + "\n".join(steps)
+                + "\n\nВажно: друг должен подписаться на все каналы и не выходить из них. "
                 "Если друг выйдет из канала или заблокирует бота, друг снимается."
             )
         else:
